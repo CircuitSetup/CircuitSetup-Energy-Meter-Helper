@@ -38,7 +38,10 @@ from custom_components.circuitsetup_energy_meter_helper.device_builder import (
     ConfigChangedError,
     ESPHomeConfigSnapshot,
 )
-from custom_components.circuitsetup_energy_meter_helper.entity_binding import bind_meter
+from custom_components.circuitsetup_energy_meter_helper.entity_binding import (
+    bind_meter,
+    bind_native_meter,
+)
 from custom_components.circuitsetup_energy_meter_helper.entity_catalog import (
     EntityCatalog,
 )
@@ -1198,7 +1201,12 @@ def test_successful_task17_gain_updates_server_owned_pending_table() -> None:
     asyncio.run(run())
 
 
-def test_runtime_only_calibration_records_native_origin_without_yaml() -> None:
+@pytest.mark.parametrize("use_snapshot_reader", (False, True))
+def test_runtime_only_calibration_records_native_origin_without_yaml(
+    use_snapshot_reader: bool,
+) -> None:
+    from tests.test_websocket_api import _native_entities
+
     async def run() -> None:
         markers: list[object] = []
 
@@ -1215,11 +1223,22 @@ def test_runtime_only_calibration_records_native_origin_without_yaml() -> None:
         session = FakeCalibrationSession(
             evidence, after=sample_window(10.0, 10.0, 10.0)
         )
+        async def native_only_snapshot(mac: str, target_topology: object) -> None:
+            assert mac == "aabbccddeeff"
+            assert target_topology == topology(0)
+
         sessions = SessionManager()
-        engine = CalibrationEngine(sessions, persist_marker)
+        binding = bind_native_meter(EntityCatalog(_native_entities(), 1), topology(0))
+        engine = ProductionCalibrationEngine(
+            sessions,
+            persist_marker,
+            calibration_snapshot_reader=(
+                native_only_snapshot if use_snapshot_reader else None
+            ),
+        )
 
         result = await engine.async_calibrate_current(
-            "aabbccddeeff", session, native_meter(), 1, 10.0, 1.0, 1.0
+            "aabbccddeeff", session, binding, 1, 10.0, 1.0, 1.0
         )
 
         pending = sessions.pending_calibration("aabbccddeeff")

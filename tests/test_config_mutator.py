@@ -3285,7 +3285,10 @@ def test_aggregate_preview_rejects_non_scalar_sensor_sequence_entry(
         build_meter_configuration_mutation(snapshot, _topology(), current, requested)
 
 
-def test_aggregate_energy_signs_and_one_ct_power_multiplier_are_semantic_only() -> None:
+@pytest.mark.parametrize("energy_mode", (EnergyMode.CONSUMPTION, EnergyMode.GENERATION))
+def test_aggregate_energy_signs_and_one_ct_power_multiplier_are_semantic_only(
+    energy_mode: EnergyMode,
+) -> None:
     """Energy clamps are explicit and doubling never changes aggregate current."""
     snapshot = _contract_snapshot()
     topology = _topology()
@@ -3293,7 +3296,7 @@ def test_aggregate_energy_signs_and_one_ct_power_multiplier_are_semantic_only() 
     requested = replace(
         current.configuration,
         aggregates=(
-            CircuitAggregate("load", "Load", CircuitRole.BRANCH, (ChannelTotalSource("channel", 1),), MeasurementMethod.ONE_CT_DOUBLE_POWER, EnergyMode.CONSUMPTION, TotalOutputSettings(True, True, EnergyMode.CONSUMPTION is not EnergyMode.NONE)),
+            CircuitAggregate("load", "Load", CircuitRole.BRANCH, (ChannelTotalSource("channel", 1),), MeasurementMethod.ONE_CT_DOUBLE_POWER, energy_mode, TotalOutputSettings(True, True, True)),
             CircuitAggregate("solar", "Solar", CircuitRole.SOLAR, (ChannelTotalSource("channel", 2),), MeasurementMethod.DIRECT, EnergyMode.GENERATION, TotalOutputSettings(True, False, EnergyMode.GENERATION is not EnergyMode.NONE)),
         ),
     )
@@ -3303,7 +3306,7 @@ def test_aggregate_energy_signs_and_one_ct_power_multiplier_are_semantic_only() 
         "# CircuitSetup Energy Meter Helper: aggregates v1\n", 1
     )[1].split("# End CircuitSetup", 1)[0]
 
-    assert "lambda: return std::max(0.0f, id(ct1Watts).state * 2.0);" in block
+    assert "lambda: return std::max(0.0f, id(ct1Watts).state * 2.0f);" in block
     assert "lambda: return id(ct1Amps).state;" in block
     assert "power_id: loadWatts" in block
     assert "lambda: return std::max(0.0f, id(ct2Watts).state);" in block
@@ -3312,6 +3315,50 @@ def test_aggregate_energy_signs_and_one_ct_power_multiplier_are_semantic_only() 
     _assert_daily_energy(block, "solarWatts")
     assert "  - platform: integration" not in block
     assert "id(ct1Amps).state * 2.0" not in block
+
+    for literal in ("2.0f", "2.0"):
+        content = plan.proposed_content.replace(" * 2.0f", f" * {literal}")
+        saved = replace(snapshot, content=content, sha256=sha256(content.encode()).hexdigest())
+        reloaded = _inventory(saved, topology)
+        assert "aggregate_semantics_unreadable" not in reloaded.warnings
+        load = next(item for item in reloaded.configuration.aggregates if item.aggregate_id == "load")
+        assert load.measurement_method is MeasurementMethod.ONE_CT_DOUBLE_POWER
+        assert load.energy_mode is energy_mode
+
+
+def test_meter_edit_repairs_only_managed_doubled_power_formula() -> None:
+    snapshot, topology = _contract_snapshot(), _topology()
+    current = _owned_inventory(snapshot, topology)
+    load = CircuitAggregate(
+        "load", "Load", CircuitRole.BRANCH, (ChannelTotalSource("channel", 1),),
+        MeasurementMethod.ONE_CT_DOUBLE_POWER, EnergyMode.CONSUMPTION,
+        TotalOutputSettings(True, True, True),
+    )
+    generated = build_meter_configuration_mutation(
+        snapshot, topology, current, _aggregate_request(current, load)
+    ).proposed_content
+    external = (
+        "  - platform: template\n    id: externalEstimate\n"
+        "    lambda: return id(ct1Watts).state * 2.0;\n"
+    )
+    old_source = generated.replace(" * 2.0f", " * 2.0").replace(
+        "  - platform: uptime", external + "  - platform: uptime"
+    )
+    snapshot = replace(snapshot, content=old_source, sha256=sha256(old_source.encode()).hexdigest())
+    current = _inventory(snapshot, topology)
+    unchanged = build_meter_configuration_mutation(snapshot, topology, current, current.configuration)
+    assert unchanged.proposed_content == old_source
+    requested = replace(
+        current.configuration, meter=replace(current.configuration.meter, update_interval_s=5)
+    )
+    plan = build_meter_configuration_mutation(snapshot, topology, current, requested)
+
+    old_block = ESPHomeConfigDocument.parse(old_source).managed_blocks["aggregates"].content
+    new_block = ESPHomeConfigDocument.parse(plan.proposed_content).managed_blocks["aggregates"].content
+    assert "id: loadWatts" in old_block and " * 2.0);" in old_block
+    assert new_block == old_block.replace(" * 2.0);", " * 2.0f);")
+    assert external in plan.proposed_content
+    assert "multiplier" in plan.redacted_diff
 
 
 def test_aggregate_preview_refuses_legacy_contract_and_never_invents_default_total() -> None:

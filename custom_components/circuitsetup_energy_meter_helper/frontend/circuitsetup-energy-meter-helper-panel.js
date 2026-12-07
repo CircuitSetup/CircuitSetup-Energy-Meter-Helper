@@ -1649,13 +1649,15 @@ class HelperApi {
       ...electricalSystem !== null && electricalSystem !== void 0 && lineFrequencyHz !== null && lineFrequencyHz !== void 0 ? { electrical_system: electricalSystem, line_frequency_hz: lineFrequencyHz } : {}
     });
     this.rescan = () => this.call("rescan", (value) => setup(value, "rescan"));
-    this.adoptDevice = (deviceId) => this.call("adopt_device", (value) => {
+    this.adoptDevice = (deviceId, runtimeOnly = false) => this.call("adopt_device", (value) => {
       const item = record(value, "adopt_device");
-      string(item.device_id, "adopt_device");
-      string(item.configuration, "adopt_device");
+      const configuration = string(item.configuration, "adopt_device", runtimeOnly);
+      if (item.device_id !== deviceId || runtimeOnly && (configuration !== null || item.imported !== false)) {
+        throw new Error("adopt_device response is invalid");
+      }
       if (item.imported !== void 0) boolean(item.imported, "adopt_device");
       return value;
-    }, { device_id: deviceId });
+    }, { device_id: deviceId, ...runtimeOnly ? { runtime_only: true } : {} });
     this.previewCtConfig = (deviceId, planId, sourceSha256, changes, packageOptions2) => this.call("preview_ct_config", (value) => transaction(value, "preview_ct_config"), {
       device_id: deviceId,
       plan_id: planId,
@@ -4702,8 +4704,9 @@ class CircuitSetupPanel extends i$2 {
     });
   }
   receiveSetupSnapshot(snapshot, allowAutomaticImport) {
+    const wasEmpty = this.setupDeviceIds.size === 0;
     const discovered = snapshot.devices.filter((device2) => !this.setupDeviceIds.has(device2.entry_id)).sort((first, second) => first.entry_id.localeCompare(second.entry_id));
-    const eligible = discovered.filter((device2) => device2.project_name.startsWith(CIRCUITSETUP_PROJECT_PREFIX));
+    const eligible = discovered.filter((device2) => isOfficialProjectName(device2.project_name));
     this.setup = snapshot;
     this.setupDeviceIds = new Set(snapshot.devices.map((device2) => device2.entry_id));
     if (this.pendingAction) {
@@ -4711,21 +4714,23 @@ class CircuitSetupPanel extends i$2 {
       return;
     }
     if (this.step !== "setup" || this.topology) return this.requestUpdate();
+    if (this.selectedDeviceId || this.existingSearchComplete || this.existingInspection) return this.requestUpdate();
     const bound = snapshot.devices.find((device2) => device2.entry_id === snapshot.bound_device_id);
-    if (bound && !this.selectedDeviceId) {
+    if (bound) {
       void this.configureDevice(bound.entry_id);
       return;
     }
-    if (!eligible.length) return this.requestUpdate();
-    if (allowAutomaticImport && eligible.length === 1 && !this.pendingAction) {
-      const deviceId = eligible[0].entry_id;
+    if (snapshot.bound_device_id) return this.requestUpdate();
+    const candidate = eligible[0];
+    if (!candidate) return this.requestUpdate();
+    if (allowAutomaticImport && wasEmpty && snapshot.devices.length === 1 && candidate.importable && !candidate.configuration) {
+      const deviceId = candidate.entry_id;
       this.selectDevice(deviceId);
       this.announcement = "Device added to Home Assistant. Importing into ESPHome Builder…";
       void this.adopt(deviceId);
       return;
     }
-    this.selectDevice(eligible.length === 1 ? eligible[0].entry_id : null);
-    this.announcement = eligible.length > 1 ? "Multiple CircuitSetup meters were discovered. Choose one to import." : "CircuitSetup energy meter discovered.";
+    this.announcement = snapshot.devices.length > 1 ? "Multiple CircuitSetup meters were discovered. Choose one to import." : "CircuitSetup energy meter discovered.";
     this.requestUpdate();
   }
   loadFirmwareIndex() {
@@ -5073,7 +5078,8 @@ class CircuitSetupPanel extends i$2 {
       return;
     }
     if (this.setup?.bound_device_id !== void 0 && this.setup.bound_device_id !== deviceId) {
-      await this.adopt(deviceId);
+      const runtimeOnly = Boolean(device2 && isOfficialProjectName(device2.project_name) && !device2.configuration && !device2.importable);
+      await this.adopt(deviceId, runtimeOnly);
       return;
     }
     this.newInstallDeviceId = null;
@@ -5199,7 +5205,7 @@ class CircuitSetupPanel extends i$2 {
       this.requestUpdate();
     }
   }
-  async adopt(deviceId = this.selectedDeviceId) {
+  async adopt(deviceId = this.selectedDeviceId, runtimeOnly = false) {
     if (!this.api || !deviceId || this.pendingAction) return;
     const inspected = this.existingInspection?.device.entry_id === deviceId;
     const api = this.api;
@@ -5215,7 +5221,7 @@ class CircuitSetupPanel extends i$2 {
     this.requestUpdate();
     let fallback = "Adoption is unavailable for this meter.";
     try {
-      const adoption = await api.adoptDevice(deviceId);
+      const adoption = await api.adoptDevice(deviceId, runtimeOnly);
       if (!ownsAdoption()) return;
       if (deviceId !== this.selectedDeviceId) {
         this.selectDevice(deviceId);
@@ -5232,23 +5238,27 @@ class CircuitSetupPanel extends i$2 {
       fallback = "Meter setup could not be loaded.";
       await this.subscribeSetup(connectionGeneration, api);
       if (!owns()) return;
-      fallback = "Meter settings could not be loaded.";
-      const importedConfiguration = await api.getMeterConfiguration(deviceId);
-      if (!owns()) return;
-      this.setMeterConfiguration(importedConfiguration);
+      if (runtimeOnly) {
+        this.configurationMode = "runtime_only";
+      } else {
+        fallback = "Meter settings could not be loaded.";
+        const importedConfiguration = await api.getMeterConfiguration(deviceId);
+        if (!owns()) return;
+        this.setMeterConfiguration(importedConfiguration);
+      }
       fallback = "Topology evidence could not be loaded.";
       const result = await api.getTopology(deviceId);
       if (!owns()) return;
       this.importFailedDeviceId = null;
       this.existingInspection = null;
-      this.announcement = "Meter imported into ESPHome Builder.";
+      this.announcement = runtimeOnly ? "Meter selected for calibration." : "Meter imported into ESPHome Builder.";
       this.showTopologyResult(result);
       fallback = "Saved work could not be loaded.";
       await this.restoreActiveWork(api, deviceId, generation);
     } catch (error) {
       if (!owns()) return;
       this.importFailedDeviceId = deviceId;
-      const message = error.code === "device_busy" ? "Finish or cancel current work before importing another meter." : error instanceof Error && error.message === "helper rebind timed out" ? "Import completed, but Home Assistant is still reconnecting. Retry import or reload the helper." : this.safeErrorMessage(error, fallback);
+      const message = error.code === "device_busy" ? "Finish or cancel current work before importing another meter." : error instanceof Error && error.message === "helper rebind timed out" ? runtimeOnly ? "Home Assistant is still reconnecting. Retry opening calibration or reload the helper." : "Import completed, but Home Assistant is still reconnecting. Retry import or reload the helper." : this.safeErrorMessage(error, fallback);
       this.fail(error, message);
     } finally {
       if (owns()) {

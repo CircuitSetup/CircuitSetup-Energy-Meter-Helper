@@ -789,7 +789,9 @@ def _label_workflow(monkeypatch: pytest.MonkeyPatch) -> tuple[EntryWorkflow, _La
     class Builder:
         async def async_list_devices(self) -> dict[str, Any]:
             calls["list"] += 1
-            return {"configured": [{"name": "meter", "configuration": "meter.yaml"}]}
+            return {"configured": [{
+                "name": "meter", "configuration": "meter.yaml", "mac_address": "aabbccddeeff",
+            }]}
 
         async def async_get_config(self, configuration: str) -> ESPHomeConfigSnapshot:
             calls["get"] += 1

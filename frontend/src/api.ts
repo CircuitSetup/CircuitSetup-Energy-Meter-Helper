@@ -1106,8 +1106,16 @@ export class HelperApi {
       : {}),
   });
   public rescan = () => this.call("rescan", (value) => setup(value, "rescan"));
-  public adoptDevice = (deviceId: string) =>
-    this.call("adopt_device", (value) => { const item = record(value, "adopt_device"); string(item.device_id, "adopt_device"); string(item.configuration, "adopt_device"); if (item.imported !== undefined) boolean(item.imported, "adopt_device"); return value as { device_id: string; configuration: string; imported?: boolean }; }, { device_id: deviceId });
+  public adoptDevice = (deviceId: string, runtimeOnly = false) =>
+    this.call("adopt_device", (value) => {
+      const item = record(value, "adopt_device");
+      const configuration = string(item.configuration, "adopt_device", runtimeOnly);
+      if (item.device_id !== deviceId || runtimeOnly && (configuration !== null || item.imported !== false)) {
+        throw new Error("adopt_device response is invalid");
+      }
+      if (item.imported !== undefined) boolean(item.imported, "adopt_device");
+      return value as { device_id: string; configuration: string | null; imported?: boolean };
+    }, { device_id: deviceId, ...(runtimeOnly ? { runtime_only: true } : {}) });
   public previewCtConfig = (
     deviceId: string,
     planId: string,

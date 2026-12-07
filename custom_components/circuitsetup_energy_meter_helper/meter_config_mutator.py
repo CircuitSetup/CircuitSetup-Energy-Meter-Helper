@@ -43,6 +43,7 @@ from .meter_inventory import (
     _legacy_replacement_sources,
     _managed_sensor_items,
     _native_totals_metadata,
+    _normalize_legacy_doubled_power,
     _plain_sensor_scalar,
     _replacement_metadata,
     _root_sensor_blocks,
@@ -522,6 +523,18 @@ def build_meter_configuration_mutation(
     )
     rendered_blocks: dict[str, list[str]] = {}
     proposed_document = ESPHomeConfigDocument.parse(content)
+    total_notes: list[str] = []
+    if (
+        not totals_changed and requested != previous
+        and current.capabilities.configuration_authoritative
+        and "aggregate_semantics_unreadable" not in current.warnings
+        and (block := proposed_document.managed_blocks.get("aggregates")) is not None
+    ):
+        repaired = _normalize_legacy_doubled_power(block.content)
+        if repaired != block.content:
+            content = content[:block.span.start] + repaired + content[block.span.end:]
+            proposed_document = ESPHomeConfigDocument.parse(content)
+            total_notes.append("~ Correct the one-CT power multiplier for firmware compilation")
     if voltage_references_changed:
         previous_gains = {
             reference.reference_id: reference.gain_voltage
@@ -535,7 +548,6 @@ def build_meter_configuration_mutation(
                 for reference in requested.meter.voltage_references
             ),
         )
-    total_notes: list[str] = []
     if totals_changed:
         selected, replacements = _select_render_totals(
             requested, topology, source_document, previous
@@ -1428,7 +1440,7 @@ def _aggregate_entry(node: PlannedTotalNode) -> str:
     power_id = f"{identifier}_power"
     power_expression = _sum_state(tuple(source.power_id for source in node.sources))
     if aggregate.measurement_method is MeasurementMethod.ONE_CT_DOUBLE_POWER:
-        power_expression += " * 2.0"
+        power_expression += " * 2.0f"
     power_internal = not aggregate.outputs.watts
     lines = _template_sensor(
         power_id,

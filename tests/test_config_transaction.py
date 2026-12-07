@@ -2895,7 +2895,8 @@ def test_rollback_failure_retains_exact_source_and_retry_handle() -> None:
     asyncio.run(run())
 
 
-def test_expiry_owns_restore_before_scrubbing_written_configuration() -> None:
+@pytest.mark.parametrize("compiled", (False, True))
+def test_expiry_owns_restore_before_scrubbing_written_configuration(compiled: bool) -> None:
     async def run() -> None:
         now = 0.0
         builder = Builder()
@@ -2909,6 +2910,10 @@ def test_expiry_owns_restore_before_scrubbing_written_configuration() -> None:
         )
         preview = await _preview(manager, content="exact prior bytes\n")
         await manager.async_confirm_write(preview.transaction_id, "admin")
+        if compiled:
+            assert (await manager.async_compile(preview.transaction_id)).state is (
+                ConfigTransactionState.INSTALL_CONFIRMATION_REQUIRED
+            )
         internal = manager.sessions._get_transaction(preview.transaction_id)
         now = 2.0
 

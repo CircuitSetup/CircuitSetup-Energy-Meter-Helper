@@ -2827,6 +2827,43 @@ describe("CircuitSetup panel", () => {
       update_interval_s: 5, voltage_references: [{ nominal_voltage_v: 120 }], authoritative: true });
   });
 
+  it("opens calibration on an unbound official meter without an editable source", async () => {
+    const meter = { ...device, configuration: null, importable: null };
+    const messages: Record<string, unknown>[] = [];
+    let bound = false;
+    const panel = await mount({
+      callWS: async <T>(message: Record<string, unknown>): Promise<T> => {
+        messages.push(message);
+        const operation = String(message.type).split("/").at(-1);
+        if (operation === "setup_status") return { state: "device_discovered", devices: [meter],
+          bound_device_id: bound ? meter.entry_id : null, configuration_authoritative: false } as T;
+        if (operation === "adopt_device" && message.runtime_only === true) {
+          bound = true;
+          return { device_id: meter.entry_id, configuration: null, imported: false } as T;
+        }
+        if (operation === "get_topology" && bound) return meterResponse().topology as T;
+        if (operation === "get_active_work" && bound) return { session: null, transaction: null, verified_calibration: null } as T;
+        throw new Error("Unexpected command " + operation);
+      },
+      connection: { subscribeMessage: async () => () => undefined },
+    });
+
+    const open = panel.shadowRoot!.querySelector<HTMLButtonElement>("[data-action=configure-device]")!;
+    expect(open.textContent).toBe("Open calibration");
+    open.click();
+    await tick(); await panel.updateComplete;
+
+    expect(messages.find(message => String(message.type).endsWith("/adopt_device"))).toMatchObject({
+      device_id: meter.entry_id, runtime_only: true,
+    });
+    expect(messages.map(message => String(message.type).split("/").at(-1))).toEqual([
+      "setup_status", "adopt_device", "setup_status", "get_topology", "get_active_work",
+    ]);
+    expect(panel.shadowRoot!.querySelector("[data-action=start-calibration]")).not.toBeNull();
+    expect(panel.shadowRoot!.querySelector<HTMLInputElement>('[name=calibration-plan][value=standard]')!.disabled).toBe(false);
+    expect((panel as unknown as { pendingAction: string }).pendingAction).toBe("");
+  });
+
   it("takes control before configuring an unbound importable meter", async () => {
     const operations: string[] = [];
     let adopted = false;
@@ -2915,6 +2952,59 @@ describe("CircuitSetup panel", () => {
     expect(panel.shadowRoot?.querySelector("h1")?.textContent).toBe("Choose meter");
     expect(panel.shadowRoot?.querySelector(".sr-status")?.textContent).toContain("Multiple CircuitSetup meters were discovered.");
     expect(panel.shadowRoot?.querySelector('[name="addon-count"]')).not.toBeNull();
+  });
+
+  it("waits for an explicit choice when another meter joins an ambiguous setup", async () => {
+    let setupCallback: ((message: unknown) => void) | undefined;
+    const adopted: unknown[] = [];
+    const first = { ...device, importable: true };
+    const second = { ...first, entry_id: "meter-2", title: "Garage meter" };
+    const third = { ...first, entry_id: "meter-3", title: "Workshop meter" };
+    const panel = await mount({
+      callWS: async <T>(message: Record<string, unknown>): Promise<T> => {
+        const operation = String(message.type).split("/").at(-1);
+        if (operation === "setup_status") return { state: "device_discovered", devices: [first, second], bound_device_id: null } as T;
+        if (operation === "adopt_device") adopted.push(message.device_id);
+        return {} as T;
+      },
+      connection: { subscribeMessage: async (callback) => {
+        setupCallback = callback as (message: unknown) => void;
+        return () => undefined;
+      } },
+    });
+
+    setupCallback?.({ state: "device_discovered", devices: [first, second, third], bound_device_id: null });
+    await panel.updateComplete;
+
+    expect(adopted).toEqual([]);
+    expect(panel.shadowRoot?.querySelectorAll("[data-action=import-device]")).toHaveLength(3);
+  });
+
+  it("keeps existing-meter search results when an importable meter appears", async () => {
+    let setupCallback: ((message: unknown) => void) | undefined;
+    const calls: string[] = [];
+    const panel = await mount({
+      callWS: async <T>(message: Record<string, unknown>): Promise<T> => {
+        const operation = String(message.type).split("/").at(-1)!;
+        calls.push(operation);
+        if (operation === "setup_status") return { state: "no_device", devices: [], bound_device_id: null } as T;
+        if (operation === "list_existing_meters") return [{ entry_id: "custom-meter", title: "Workshop",
+          project_name: null, project_version: null, compatibility: [] }] as T;
+        throw new Error("Unexpected command " + operation);
+      },
+      connection: { subscribeMessage: async (callback) => {
+        setupCallback = callback as (message: unknown) => void;
+        return () => undefined;
+      } },
+    });
+    panel.shadowRoot!.querySelector<HTMLButtonElement>("[data-action=find-existing]")!.click();
+    await tick(); await panel.updateComplete;
+    setupCallback?.({ state: "device_discovered", devices: [device], bound_device_id: null });
+    await panel.updateComplete;
+
+    expect(calls).not.toContain("adopt_device");
+    expect(panel.shadowRoot!.querySelector("[data-action=inspect-existing]")).not.toBeNull();
+    expect(panel.shadowRoot!.querySelector("[data-action=import-device]")).not.toBeNull();
   });
 
   it("times out an unresolved rebind status call", async () => {

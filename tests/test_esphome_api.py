@@ -591,6 +591,38 @@ def _restore_dump(instance_ids: tuple[str, ...]) -> str:
     )
 
 
+def test_engine_waits_for_complete_native_restore_dump() -> None:
+    async def ignore_marker(mac: str, marker: object) -> None:
+        del mac, marker
+
+    async def run() -> None:
+        client = FakeClient()
+        session = make_session([client])
+        await session.async_connect()
+        engine = CalibrationEngine(SessionManager(), ignore_marker, evidence_timeout=0.02)
+        instance_id = "meter_main1"
+        restored = asyncio.create_task(
+            engine._wait_restore(
+                session,
+                generation=session.connection_generation,
+                expected_instance_ids={instance_id},
+                allowed_instance_ids={instance_id},
+                expected_categories={instance_id: {"gain"}},
+                operation_sequence=1,
+                started_after=monotonic(),
+                baseline=session.log_lines,
+                require_connection=True,
+            )
+        )
+        await asyncio.sleep(0)
+        assert client.on_log is not None
+        client.on_log(SimpleNamespace(message=_restore_dump((instance_id,))))
+
+        assert set(await restored) == {instance_id}
+
+    asyncio.run(run())
+
+
 def test_restore_capture_survives_public_ring_rollover_and_checks_late_failure() -> None:
     async def run() -> None:
         client = FakeClient()

@@ -1724,12 +1724,15 @@ packages:
             "devices/get_config",
             "devices/list",
             "devices/get_config",
+            "devices/list",
             "devices/get_config",
             "devices/update_config",
             "devices/validate",
+            "devices/list",
             "devices/get_config",
             "firmware/compile",
             "firmware/follow_job",
+            "devices/list",
             "devices/get_config",
         ]
         assert [(method, url) for method, url, _ in transport.requests] == [
@@ -2713,13 +2716,34 @@ def test_configuration_inventory_remains_authoritative_for_multiplier(
             )
 
         workflow._inventory_for_handle = inventory  # type: ignore[method-assign]
-        handle = SimpleNamespace()
+        handle = SimpleNamespace(configuration="meter.yaml")
         assert await workflow._reporting_multiplier(handle, 1, None) == 2.0
         assert await workflow._reporting_multiplier(handle, 1, 2.0) == 2.0
         assert await workflow._reporting_multiplier(handle, 1, 1.0, {1: 1.0}) == 1.0
         with pytest.raises(WorkflowHandleError, match="confirmation is stale"):
             await workflow._reporting_multiplier(handle, 1, 1.0)
         await workflow.async_close()
+
+    asyncio.run(run())
+
+
+def test_bound_meter_uses_native_calibration_when_builder_has_no_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Builder:
+        async def async_list_devices(self) -> dict[str, Any]:
+            return {"configured": []}
+
+    async def run() -> None:
+        workflow, _binding, _sessions = await _native_only_workflow(monkeypatch)
+        workflow._builder = Builder()  # type: ignore[assignment]
+
+        status = await workflow.async_start_session("meter")
+        handle = workflow._sessions[status.session_id]
+
+        assert handle.configuration is None
+        assert await workflow._reporting_multiplier(handle, 1, 2.0) == 2.0
+        assert await workflow._async_optional_calibration_snapshot(handle.mac, handle.topology) is None
 
     asyncio.run(run())
 
