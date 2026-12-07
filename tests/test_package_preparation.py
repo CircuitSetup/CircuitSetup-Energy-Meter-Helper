@@ -830,3 +830,73 @@ def test_explicit_inspection_uses_secondary_api_and_reuses_adoption_boundary(
     import asyncio
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("source_reassigned", (False, True))
+def test_admitted_custom_meter_calibrates_only_from_its_verified_source(source_reassigned: bool) -> None:
+    import asyncio
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from custom_components.circuitsetup_energy_meter_helper.calibration_engine import (
+        CalibrationState,
+    )
+    from custom_components.circuitsetup_energy_meter_helper.preflight import (
+        PreflightResult,
+    )
+    from custom_components.circuitsetup_energy_meter_helper.workflow import (
+        WorkflowCapabilityUnavailable,
+        _SessionHandle,
+    )
+    from tests.test_calibration_engine_voltage import (
+        FakeCalibrationSession,
+        gain_evidence,
+    )
+    from tests.test_preflight import binding
+
+    async def run() -> None:
+        admitted, _, sessions, device, content, _ = _admitted_transaction_workflow()
+        mac = "aabbccddeeff"
+        snapshot = ESPHomeConfigSnapshot("legacy.yaml", content, sha256(content.encode()).hexdigest())
+        builder = SimpleNamespace(
+            async_list_devices=AsyncMock(return_value={"configured": [
+                {"configuration": snapshot.configuration, "mac_address": mac}
+            ]}),
+            async_get_config=AsyncMock(return_value=snapshot),
+        )
+        api = FakeCalibrationSession(gain_evidence(
+            "meter_main1", voltage_changes=(True, True, True), reference_voltages=(120., 120., 120.)
+        ))
+        store = SimpleNamespace(
+            async_save_interrupted_session=AsyncMock(),
+            async_finalize_verified_calibration=AsyncMock(),
+            async_get_meter_configuration=AsyncMock(return_value=None),
+        )
+        workflow = EntryWorkflow(
+            admitted._hass, admitted._provisioning, sessions, store, device.entry_id, api, builder
+        )
+        topology = (await workflow.async_get_topology(device.entry_id))["topology"]
+        meter = replace(binding(0), topology=topology)
+        workflow._sessions["session"] = _SessionHandle(
+            "session", device.entry_id, mac, topology, snapshot.configuration, {}, meter,
+            PreflightResult(()), {}, float("inf"), configuration_sha256=snapshot.sha256,
+            configuration_authoritative=True,
+        )
+
+        if source_reassigned:
+            builder.async_list_devices.return_value["configured"][0]["mac_address"] = "001122334455"
+
+        calibrate = workflow._calibration.async_calibrate_voltage(
+            mac, api, meter, "main_1", trusted_voltage=120.0, tolerance_percent=1.0
+        )
+        if source_reassigned:
+            with pytest.raises(WorkflowCapabilityUnavailable, match="ownership changed"):
+                await calibrate
+            assert not any(event[0] in {"number", "button"} for event in api.events)
+            return
+
+        result = await calibrate
+        assert result.state is CalibrationState.APPLIED_PENDING_RESTART_VERIFICATION
+        assert sum(event[0] == "button" for event in api.events) == 1
+
+    asyncio.run(run())

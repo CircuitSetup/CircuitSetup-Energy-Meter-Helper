@@ -736,7 +736,10 @@ class EntryWorkflow:
             store.async_save_interrupted_session,
             persist_verified=store.async_finalize_verified_calibration,
             calibration_snapshot_reader=(
-                self._async_calibration_snapshot if device_builder is not None else None
+                self._async_optional_calibration_snapshot if device_builder is not None else None
+            ),
+            calibration_topology_resolver=(
+                self._calibration_source_topology if device_builder is not None else None
             ),
             trusted_voltage_fingerprint_reader=(
                 self._async_trusted_voltage_fingerprint
@@ -1026,12 +1029,19 @@ class EntryWorkflow:
             "verified_calibration": await self._store.async_get_verified_calibration(mac),
         }
 
-    async def async_adopt_device(self, device_id: str) -> dict[str, str | bool]:
+    async def async_adopt_device(
+        self, device_id: str, *, runtime_only: bool = False,
+    ) -> dict[str, str | bool | None]:
         device = self._adoption_device(device_id)
         self._assert_rebind_idle(device_id)
-        builder = self._require_builder()
         entry = self._entry(device_id)
         project_name = _project_name(entry)
+        if runtime_only:
+            if entry.domain != "esphome" or not is_supported_project(project_name):
+                raise WorkflowCapabilityUnavailable("native calibration is unavailable")
+            self._mac(device_id)
+            return {"device_id": device_id, "configuration": None, "imported": False}
+        builder = self._require_builder()
         inspection = None
         if not is_supported_project(project_name):
             inspection = await self._assert_inspection_current(device_id, builder)
@@ -1418,13 +1428,14 @@ class EntryWorkflow:
         configuration: str | None = None
         snapshot: ESPHomeConfigSnapshot | None = None
         substitutions: dict[str, str] = {}
-        if self._builder is None:
+        try:
+            snapshot = await self._async_snapshot(device)
+        except WorkflowCapabilityUnavailable:
             topology = topology_from_native(device.project_name)
             binding = bind_native_meter(
                 EntityCatalog(api.entities, api.connection_generation), topology
             )
         else:
-            snapshot = await self._async_snapshot(device)
             if sha256(snapshot.content.encode()).hexdigest() != snapshot.sha256:
                 raise WorkflowHandleError("configuration snapshot is untrusted")
             document = ESPHomeConfigDocument.parse(snapshot.content)
@@ -2616,6 +2627,11 @@ class EntryWorkflow:
                 lease.release()
             handle.offset_active = (board_index, stage)
             self._publish(handle)
+
+            def renew_claim() -> None:
+                self._assert_claim(handle, revision)
+                self._refresh(handle)
+
             result = await self._calibration.async_calibrate_prepared_offset_board(
                 handle.mac,
                 api,
@@ -2626,14 +2642,14 @@ class EntryWorkflow:
                 source_reader=lambda: self._async_calibration_snapshot(
                     handle.mac, handle.topology
                 ),
-                claim_guard=lambda: self._assert_claim(handle, revision),
+                claim_guard=renew_claim,
                 timing_policy=handle.timing_policy,
                 stage_one_configured=(board_index, 1) in _completed_configured_offset_targets(
                     entries, document.configured_offset_phase_entries,
                     handle.topology.board_count,
                 ),
             )
-            self._assert_claim(handle, revision)
+            renew_claim()
             handle.offset_results[(board_index, stage)] = result
             handle.stock_offset_pending = True
             handle.state = str(result.state)
@@ -3314,6 +3330,14 @@ class EntryWorkflow:
     async def _async_calibration_snapshot(
         self, mac: str, topology: MeterTopology
     ) -> ESPHomeConfigSnapshot:
+        snapshot = await self._async_optional_calibration_snapshot(mac, topology)
+        if snapshot is None:
+            raise WorkflowCapabilityUnavailable("calibration source handoff is unavailable")
+        return snapshot
+
+    async def _async_optional_calibration_snapshot(
+        self, mac: str, topology: MeterTopology
+    ) -> ESPHomeConfigSnapshot | None:
         handle = next(
             (
                 item
@@ -3325,9 +3349,11 @@ class EntryWorkflow:
         if handle is None:
             raise WorkflowHandleError("calibration session is stale")
         if handle.configuration is None:
-            raise WorkflowCapabilityUnavailable(
-                "calibration source handoff is unavailable"
-            )
+            return None
+        if await self._async_builder_configuration(
+            handle.device_id, handle.configuration, expected_mac=handle.mac,
+        ) != handle.configuration:
+            raise WorkflowCapabilityUnavailable("configuration ownership changed")
         snapshot = await self._require_builder().async_get_config(handle.configuration)
         if (
             handle.configuration_sha256 is not None
@@ -3358,7 +3384,7 @@ class EntryWorkflow:
         confirmed: float | None,
         pending: Mapping[int, float] | None = None,
     ) -> float:
-        if self._builder is not None:
+        if handle.configuration is not None:
             authoritative = (await self._inventory_for_handle(handle)).channels[
                 channel - 1
             ].reporting_multiplier
@@ -3398,19 +3424,9 @@ class EntryWorkflow:
 
     async def _async_snapshot(self, device: DiscoveredDevice) -> ESPHomeConfigSnapshot:
         builder = self._require_builder()
-        configuration = device.configuration
-        list_devices = getattr(builder, "async_list_devices", None)
-        if callable(list_devices):
-            try:
-                listing = await list_devices()
-            except ConnectionError:
-                listing = None
-            if isinstance(listing, Mapping):
-                current = device_builder_status(
-                    self._entry(device.entry_id), listing
-                ).configuration
-                if current is not None:
-                    configuration = current
+        configuration = await self._async_builder_configuration(
+            device.entry_id, device.configuration,
+        )
         if configuration is None:
             raise WorkflowCapabilityUnavailable(
                 "the Device Builder configuration is unavailable"
@@ -3425,6 +3441,43 @@ class EntryWorkflow:
         return replace(
             snapshot,
             configuration_authoritative=source_is_official,
+        )
+
+    async def async_assert_configuration_owner(
+        self, mac: str, configuration: str,
+    ) -> None:
+        """Check the live device-to-file association before a filename-based operation."""
+        device_id = self._esphome_entry_id
+        if device_id is None:
+            raise WorkflowHandleError("configuration meter identity changed")
+        if await self._async_builder_configuration(
+            device_id, configuration, expected_mac=mac,
+        ) != configuration:
+            raise WorkflowCapabilityUnavailable("configuration ownership changed")
+
+    async def _async_builder_configuration(
+        self, device_id: str, known_configuration: str | None,
+        *, expected_mac: str | None = None,
+    ) -> str | None:
+        list_devices = getattr(self._require_builder(), "async_list_devices", None)
+        if not callable(list_devices):
+            return known_configuration
+        if expected_mac is not None and self._mac(device_id) != expected_mac:
+            raise WorkflowHandleError("configuration meter identity changed")
+        return device_builder_status(
+            self._entry(device_id), await list_devices(), strict=True,
+        ).configuration
+
+    def _calibration_source_topology(
+        self,
+        snapshot: ESPHomeConfigSnapshot,
+        document: ESPHomeConfigDocument,
+    ) -> MeterTopology:
+        if self._esphome_entry_id is None:
+            raise WorkflowHandleError("calibration device is not bound")
+        return self._topology_from_document(
+            document, self._device(self._esphome_entry_id), snapshot.sha256,
+            snapshot.configuration,
         )
 
     def _topology_from_document(
@@ -3684,14 +3737,31 @@ class EntryWorkflow:
         current = self._esphome_entry_id
         if current is None or current == device_id:
             return
-        mac = self._mac(current)
+        if self._hass.config_entries.async_get_entry(current) is None:
+            # HA may remove the old entry before the workflow releases its work.
+            owned_macs = {handle.mac for handle in self._sessions.values()} | {
+                transaction.mac for transaction in self._sessions_owner._transactions()
+            }
+            for mac in owned_macs:
+                self._assert_meter_idle(mac)
+            if self._cleaning_macs or self._sessions_owner.has_config_lock():
+                raise CalibrationBusyError("the previous meter still has active work")
+            return
+        self._assert_meter_idle(self._mac(current))
+
+    def _assert_meter_idle(self, mac: str) -> None:
         with self._guard(mac):
             self._prune_device_sessions_locked(mac)
             if any(
-                handle.mac == mac and handle.state not in {"verified", "cancelled"}
+                handle.mac == mac and (
+                    handle.state not in {"verified", "cancelled"}
+                    or handle.active_task is not None
+                )
                 for handle in self._sessions.values()
             ):
                 raise CalibrationBusyError(mac)
+        if mac in self._cleaning_macs or self._sessions_owner.is_config_locked(mac):
+            raise CalibrationBusyError(mac)
         if self.transactions is not None:
             transaction = self.transactions.active_status(mac)
             if transaction is not None and (

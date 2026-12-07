@@ -86,7 +86,10 @@ _NATIVE_REVIEW_STALE_ERROR = "native offset review is stale; review readiness ag
 type MarkerWriter = Callable[[str, StoredInterruptedSession | None], Awaitable[None]]
 type VerifiedWriter = Callable[[VerifiedCalibrationRecord], Awaitable[None]]
 type CalibrationSnapshotReader = Callable[
-    [str, MeterTopology], Awaitable[ESPHomeConfigSnapshot]
+    [str, MeterTopology], Awaitable[ESPHomeConfigSnapshot | None]
+]
+type CalibrationTopologyResolver = Callable[
+    [ESPHomeConfigSnapshot, ESPHomeConfigDocument], MeterTopology
 ]
 type TrustedVoltageFingerprintReader = Callable[
     [str, ESPHomeConfigDocument, MeterTopology], Awaitable[str | None]
@@ -230,6 +233,7 @@ class CalibrationEngine:
         restart_restore_timeout: float = 120.0,
         restart_backoff_initial: float = 0.25,
         calibration_snapshot_reader: CalibrationSnapshotReader | None = None,
+        calibration_topology_resolver: CalibrationTopologyResolver | None = None,
         trusted_voltage_fingerprint_reader: TrustedVoltageFingerprintReader
         | None = None,
     ) -> None:
@@ -254,6 +258,7 @@ class CalibrationEngine:
         self._restart_restore_timeout = restart_restore_timeout
         self._restart_backoff_initial = restart_backoff_initial
         self._calibration_snapshot_reader = calibration_snapshot_reader
+        self._calibration_topology_resolver = calibration_topology_resolver
         self._trusted_voltage_fingerprint_reader = trusted_voltage_fingerprint_reader
         self._operation_sequences: dict[str, int] = {}
 
@@ -525,7 +530,12 @@ class CalibrationEngine:
     ) -> PendingCalibrationOrigin | None:
         """Revalidate the authoritative source before each leased mutation."""
         pending = self.sessions.calibration_origin_for_update(lease, session, binding)
-        if self._calibration_snapshot_reader is None:
+        snapshot = (
+            await self._calibration_snapshot_reader(lease.mac, binding.topology)
+            if self._calibration_snapshot_reader is not None
+            else None
+        )
+        if snapshot is None:
             if pending is not None:
                 if (
                     pending.config_filename is not None
@@ -536,7 +546,6 @@ class CalibrationEngine:
             return self.sessions._begin_calibration_origin(
                 lease, session, binding, None
             )
-        snapshot = await self._calibration_snapshot_reader(lease.mac, binding.topology)
         if (
             not isinstance(snapshot, ESPHomeConfigSnapshot)
             or sha256(snapshot.content.encode()).hexdigest() != snapshot.sha256
@@ -546,9 +555,12 @@ class CalibrationEngine:
             raise ValueError("authoritative configuration filename is invalid")
         document = ESPHomeConfigDocument.parse(snapshot.content)
         try:
-            source_topology = topology_from_config(
-                document,
-                native_project_name=binding.topology.project_name,
+            source_topology = (
+                self._calibration_topology_resolver(snapshot, document)
+                if self._calibration_topology_resolver is not None
+                else topology_from_config(
+                    document, native_project_name=binding.topology.project_name
+                )
             )
         except ValueError as error:
             raise ValueError(
@@ -1937,19 +1949,19 @@ class CalibrationEngine:
             _require_connected_generation(session, generation)
         wait = getattr(session, "async_wait_for_restore", None)
         if wait is not None:
-            async with asyncio.timeout(evidence_timeout):
-                evidence = cast(
-                    dict[str, object],
-                    await wait(
-                        connection_generation=generation,
-                        expected_instance_ids=expected_instance_ids,
-                        allowed_instance_ids=allowed_instance_ids,
-                        expected_categories=expected_categories,
-                        operation_sequence=operation_sequence,
-                        started_after=started_after,
-                        timeout=evidence_timeout,
-                    ),
-                )
+            # The native collector checks late failures through the end of this window.
+            evidence = cast(
+                dict[str, object],
+                await wait(
+                    connection_generation=generation,
+                    expected_instance_ids=expected_instance_ids,
+                    allowed_instance_ids=allowed_instance_ids,
+                    expected_categories=expected_categories,
+                    operation_sequence=operation_sequence,
+                    started_after=started_after,
+                    timeout=evidence_timeout,
+                ),
+            )
             if require_connection:
                 _require_connected_generation(session, generation)
             return evidence

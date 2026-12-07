@@ -90,6 +90,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 store,
                 sessions,
                 offset_recovery=offset_recovery,
+                verify_source_owner=workflow.async_assert_configuration_owner,
             )
             if device_builder is not None and api_session is not None
             else None

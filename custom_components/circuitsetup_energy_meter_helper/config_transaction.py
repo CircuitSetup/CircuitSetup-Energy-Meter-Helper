@@ -514,6 +514,7 @@ class ConfigTransactionManager:
         confirmation_ttl: float = DEFAULT_CONFIRMATION_TTL,
         clock: Callable[[], float] = monotonic,
         offset_recovery: OffsetRecovery | None = None,
+        verify_source_owner: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         if not 1.0 <= confirmation_ttl <= MAX_CONFIRMATION_TTL:
             raise ValueError("confirmation TTL must be between 1 and 3600 seconds")
@@ -532,6 +533,7 @@ class ConfigTransactionManager:
         self._confirmation_ttl = confirmation_ttl
         self._clock = clock
         self._offset_recovery = offset_recovery
+        self._verify_source_owner = verify_source_owner
         self._subscribers: dict[str, set[Callable[[TransactionStatus], None]]] = {}
 
     def assert_confirmation(
@@ -1167,7 +1169,6 @@ class ConfigTransactionManager:
             transaction.lease = await self.sessions.async_acquire_config(
                 transaction.mac
             )
-            await self._check_configuration_source(transaction, proposed=False)
             try:
                 verification_current = (
                     transaction.verification_id is None
@@ -1203,6 +1204,7 @@ class ConfigTransactionManager:
                             TransactionEvidenceCode.SOURCE_CHANGED,
                         )
                 raise ConfigMutationError("verified calibration preview was superseded")
+            await self._check_configuration_source(transaction, proposed=False)
             plan, prior_content = _sensitive(transaction)
             if (
                 transaction.purpose == "install_configuration"
@@ -1368,6 +1370,7 @@ class ConfigTransactionManager:
         _evidence(transaction, cause)
         try:
             async with asyncio.timeout(self._reconciliation_timeout):
+                await self._assert_source_owner(transaction, plan.configuration)
                 current = await self._device_builder.async_get_config(
                     plan.configuration
                 )
@@ -1507,6 +1510,7 @@ class ConfigTransactionManager:
                         "YAML handoff is unavailable; offset calibration remains "
                         "saved in flash"
                     )
+            await self._check_configuration_source(transaction, proposed=True)
             try:
                 # OTA can succeed even when its response or later verification fails.
                 fingerprint, cancelled = await self._drain_persistence_commit(
@@ -1534,7 +1538,6 @@ class ConfigTransactionManager:
                 )
             finally:
                 transaction.persistence_commit_started = False
-            await self._check_configuration_source(transaction, proposed=True)
             transaction.upload_progress.clear()
             transaction.evidence[:] = [
                 code
@@ -1848,13 +1851,14 @@ class ConfigTransactionManager:
         self, transaction: _ConfigTransaction, *, proposed: bool, final_installed: bool = False
     ) -> None:
         preparation = transaction.offset_preparation or transaction.offset_finalization
-        # DeviceBuilder checks the original source immediately before its write.
-        # Every later filename-based operation must still own the proposed source.
-        if preparation is None and not proposed:
-            return
         try:
             if transaction.preparation_guard is not None:
                 transaction.preparation_guard()
+            plan, prior = _sensitive(transaction)
+            await self._assert_source_owner(transaction, plan.configuration)
+            # Device Builder checks the original content immediately before writing.
+            if preparation is None and not proposed:
+                return
             if preparation is not None:
                 if self._offset_recovery is None or transaction.lease is None:
                     raise ValueError("stock offset preparation is unavailable")
@@ -1876,7 +1880,6 @@ class ConfigTransactionManager:
                     transaction.topology, evidence=()
                 ):
                     raise ValueError("stock offset topology changed")
-            plan, prior = _sensitive(transaction)
             source = await self._device_builder.async_get_config(plan.configuration)
             content = plan.proposed_content if proposed else prior
             if (
@@ -1909,6 +1912,12 @@ class ConfigTransactionManager:
                     else "confirmed configuration source is stale or unavailable"
                 ) from None
             raise
+
+    async def _assert_source_owner(
+        self, transaction: _ConfigTransaction, configuration: str,
+    ) -> None:
+        if self._verify_source_owner is not None:
+            await self._verify_source_owner(transaction.mac, configuration)
 
     async def _drain_persistence_commit[T](
         self, transaction: _ConfigTransaction, commit: Coroutine[Any, Any, T]
@@ -2033,6 +2042,7 @@ class ConfigTransactionManager:
             try:
                 # DeviceBuilder.async_restore_content owns restore plus exactly one validation.
                 async with asyncio.timeout(self._reconciliation_timeout):
+                    await self._assert_source_owner(transaction, plan.configuration)
                     await self._device_builder.async_restore_content(
                         plan.configuration,
                         prior_content,
@@ -2107,7 +2117,7 @@ class ConfigTransactionManager:
         transaction.expires_at = self._clock() + self._confirmation_ttl
 
     def _expire(self, transaction: _ConfigTransaction) -> None:
-        """Refuse an expired handle and recover any uncompiled remote write."""
+        """Refuse an expired handle and restore any write before an OTA attempt."""
         if (
             transaction.closed
             or transaction.expiry_cleanup_started
@@ -2119,13 +2129,6 @@ class ConfigTransactionManager:
             not transaction.recovered
             and transaction.write_started
             and TransactionProgress.OTA_ATTEMPTED not in transaction.progress
-            and transaction.state not in {
-                ConfigTransactionState.COMPILED,
-                ConfigTransactionState.INSTALL_CONFIRMATION_REQUIRED,
-                ConfigTransactionState.INSTALLING,
-                ConfigTransactionState.RECONNECTING,
-                ConfigTransactionState.VERIFIED,
-            }
         )
         transaction.state = ConfigTransactionState.FAILED
         if recover_write:
@@ -2139,6 +2142,8 @@ class ConfigTransactionManager:
                         await self._rollback_locked(transaction)
                 except RollbackFailedError, asyncio.CancelledError:
                     pass
+                finally:
+                    transaction.expiry_cleanup_started = False
 
             transaction.expiry_cleanup_started = True
             cleanup = asyncio.create_task(recover_then_settle())

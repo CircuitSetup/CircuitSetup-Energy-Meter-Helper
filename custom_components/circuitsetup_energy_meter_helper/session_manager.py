@@ -164,6 +164,9 @@ class SessionManager:
         locks = self._device_locks.get(canonical_mac(mac))
         return locks.config.locked() if locks else False
 
+    def has_config_lock(self) -> bool:
+        return any(locks.config.locked() for locks in self._device_locks.values())
+
     def is_calibration_locked(self, mac: str) -> bool:
         locks = self._device_locks.get(canonical_mac(mac))
         return locks.calibration.locked() if locks else False

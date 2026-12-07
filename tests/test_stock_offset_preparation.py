@@ -101,6 +101,60 @@ def test_native_first_use_rechecks_newly_reported_saved_values(tmp_path: Path) -
     asyncio.run(run())
 
 
+def test_native_recalibration_keeps_session_for_slow_two_chip_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.circuitsetup_energy_meter_helper import calibration_engine
+    from custom_components.circuitsetup_energy_meter_helper.workflow import (
+        DEFAULT_HANDLE_TTL,
+    )
+
+    async def run() -> None:
+        workflow, handle, api, recovery, sessions = _native_workflow(tmp_path)
+        api.snapshot_unknown = False
+        elapsed = 0.0
+        workflow._clock = lambda: elapsed
+        workflow._ttl = DEFAULT_HANDLE_TTL
+        handle.expires_at = DEFAULT_HANDLE_TTL
+        handle.timing_policy = calibration_engine.CalibrationTimingPolicy(60, 3)
+        check_readiness = calibration_engine.async_check_offset_readiness
+        collect_action = workflow._calibration._prepared_offset_action
+
+        async def wait_for_samples(*args: Any, **kwargs: Any) -> Any:
+            nonlocal elapsed
+            result = await check_readiness(*args, **kwargs)
+            elapsed += 120  # Three fresh updates starting at the first sample.
+            return result
+
+        async def wait_for_action(*args: Any, **kwargs: Any) -> Any:
+            nonlocal elapsed
+            timing = kwargs.pop("timing_policy")
+            elapsed += timing.evidence_timeout_s
+            return await collect_action(*args, **kwargs, timing_policy=None)
+
+        monkeypatch.setattr(calibration_engine, "async_check_offset_readiness", wait_for_samples)
+        monkeypatch.setattr(workflow._calibration, "_prepared_offset_action", wait_for_action)
+        review = await workflow.async_preview_offset_preparation(
+            handle.session_id, 0, 1, backup_acknowledged=True,
+        )
+        result = await workflow.async_resume_offset_calibration(
+            handle.session_id, review["operation_id"], 0, 1,
+            preparation_acknowledged=True,
+        )
+
+        assert elapsed >= DEFAULT_HANDLE_TTL
+        assert result.state == "captured_pending_configuration"
+        lease = await sessions.async_acquire_calibration(MAC)
+        try:
+            record = await recovery.async_load(lease)
+            assert record is not None
+            assert {item.instance_id for item in record.results} == {"meter_main1", "meter_main2"}
+        finally:
+            lease.release()
+
+    asyncio.run(run())
+
+
 def test_native_run_blocks_only_stage_with_config_offsets(tmp_path: Path) -> None:
     async def run() -> None:
         from custom_components.circuitsetup_energy_meter_helper.workflow import (

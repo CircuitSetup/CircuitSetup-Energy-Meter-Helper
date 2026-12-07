@@ -269,7 +269,7 @@ class WorkflowOwner(Protocol):
 
     async def async_get_session(self, session_id: str) -> Any: ...
 
-    async def async_adopt_device(self, device_id: str) -> Any: ...
+    async def async_adopt_device(self, device_id: str, *, runtime_only: bool = False) -> Any: ...
 
     async def async_inspect_existing_meter(self, device_id: str) -> Any: ...
 
@@ -524,7 +524,7 @@ class EntryWebsocketController:
             )
             return await self.async_call(f"{_PREFIX}setup_status", msg, user_id)
         if operation == "rescan":
-            return await self.provisioning.async_rescan()
+            return self._setup_payload(await self.provisioning.async_rescan())
         if operation == "get_diagnostics_summary":
             provider = self._diagnostics_provider
             if provider is None:
@@ -535,6 +535,8 @@ class EntryWebsocketController:
             result = provider()
             return await result if inspect.isawaitable(result) else result
         if operation == "adopt_device" and workflow is not None:
+            if msg.get("runtime_only") is True:
+                return await workflow.async_adopt_device(msg["device_id"], runtime_only=True)
             return await workflow.async_adopt_device(msg["device_id"])
         if operation == "inspect_existing_meter" and workflow is not None:
             return await workflow.async_inspect_existing_meter(msg["device_id"])
@@ -1169,6 +1171,8 @@ def _schema(command: str) -> Any:
     }
     if operation == "list_existing_meters":
         schema[vol.Optional("after_entry_id")] = _ID
+    if operation == "adopt_device":
+        schema[vol.Optional("runtime_only")] = bool
     if operation == "set_installer_intent":
         schema |= {
             vol.Required("addon_count"): vol.All(int, vol.Range(min=0, max=6)),

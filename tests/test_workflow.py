@@ -2139,6 +2139,124 @@ def test_adopt_imports_current_compatible_discovery_once() -> None:
     asyncio.run(run())
 
 
+def test_adopt_for_runtime_calibration_does_not_require_builder() -> None:
+    workflow, _ = adoption_workflow(
+        listing={"configured": [], "importable": []}, previous_entry_id=None,
+    )
+    workflow._builder = None
+
+    assert asyncio.run(workflow.async_adopt_device("new-meter", runtime_only=True)) == {
+        "device_id": "new-meter", "configuration": None, "imported": False,
+    }
+
+
+@pytest.mark.parametrize("work", ("none", "ready", "active_handoff", "expired"))
+def test_replacing_removed_meter_checks_remaining_active_work(work: str) -> None:
+    async def run() -> None:
+        workflow, builder = adoption_workflow(
+            listing={"configured": [{"name": "new-meter", "configuration": "new.yaml"}]},
+        )
+        get_entry = workflow._hass.config_entries.async_get_entry
+        workflow._hass.config_entries.async_get_entry = (
+            lambda device_id: None if device_id == "old-meter" else get_entry(device_id)
+        )
+        if work != "none":
+            handle = _adoption_session("ready")
+            if work == "expired":
+                handle.expires_at = 0.0
+            if work == "active_handoff":
+                handle.state = "verified"
+                handle.active_task = asyncio.current_task()
+            workflow._sessions[handle.session_id] = handle
+            with pytest.raises(CalibrationBusyError):
+                await workflow.async_adopt_device("new-meter")
+            assert builder.list_calls == 0
+        if work in {"none", "expired"}:
+            await asyncio.gather(*workflow._session_cleanup_tasks.values())
+            assert (await workflow.async_adopt_device("new-meter"))["configuration"] == "new.yaml"
+
+    asyncio.run(run())
+
+
+def test_meter_configuration_rejects_reassigned_builder_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.totals_browser_fixture import Fixture
+
+    async def run() -> None:
+        fixture = Fixture()
+        await fixture.initialize("child-parent")
+
+        async def list_other_meter() -> dict[str, Any]:
+            return {"configured": [{
+                "name": "garage-meter", "configuration": "meter.yaml",
+                "mac_address": "001122334455",
+            }]}
+
+        monkeypatch.setattr(fixture.builder, "async_list_devices", list_other_meter, raising=False)
+
+        with pytest.raises(WorkflowCapabilityUnavailable):
+            await fixture.workflow.async_get_meter_configuration("meter-1")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ("write", "compile", "upload", "restore"))
+def test_transaction_cannot_use_file_reassigned_after_review(
+    stage: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.circuitsetup_energy_meter_helper.config_transaction import (
+        ConfigTransactionManager,
+        RollbackFailedError,
+    )
+    from tests.totals_browser_fixture import Fixture
+
+    async def run() -> None:
+        fixture = Fixture()
+        await fixture.initialize("child-parent")
+        configuration = {"configuration": "meter.yaml", "mac_address": MAC}
+
+        async def list_devices() -> dict[str, Any]:
+            return {"configured": [configuration]}
+
+        monkeypatch.setattr(fixture.builder, "async_list_devices", list_devices, raising=False)
+        manager = ConfigTransactionManager(
+            fixture.builder, fixture.verifier, fixture.store, fixture.manager.sessions,
+            verify_source_owner=fixture.workflow.async_assert_configuration_owner,
+        )
+        fixture.workflow.transactions = manager
+        inventory = sanitize_payload(await fixture.workflow.async_get_meter_configuration("meter-1"))
+        draft = inventory["configuration"]
+        draft["default_totals"]["overall"] = {"watts": False, "amps": False, "kwh": False}
+        preview = await fixture.call({
+            "type": "preview_meter_configuration", "plan_id": inventory["plan_id"],
+            "source_sha256": inventory["source_sha256"], "configuration": draft,
+        })
+        transaction = preview.transaction_id
+        if stage != "write":
+            await manager.async_confirm_write(transaction, "admin")
+        if stage in {"upload", "restore"}:
+            await manager.async_compile(transaction)
+
+        configuration["mac_address"] = "001122334455"
+        fixture.builder.calls.clear()
+        if stage == "restore":
+            with pytest.raises(RollbackFailedError):
+                await manager.async_restore_before_unload()
+        else:
+            with pytest.raises(ValueError, match="configuration source"):
+                if stage == "write":
+                    await manager.async_confirm_write(transaction, "admin")
+                elif stage == "compile":
+                    await manager.async_compile(transaction)
+                else:
+                    await manager.async_confirm_install(transaction, "admin")
+
+        assert stage not in fixture.builder.calls
+
+    asyncio.run(run())
+
+
 def test_adopt_uses_builder_import_record_when_runtime_metadata_is_incomplete() -> None:
     async def run() -> None:
         import_data = {

@@ -1391,3 +1391,15 @@ it("validates optional server import provenance", async () => {
   hass.responses.adopt_device = { device_id: "meter-1", configuration: "meter.yaml" };
   expect((await api.adoptDevice("meter-1")).imported).toBeUndefined();
 });
+
+it("requires adoption to match the requested device and source mode", async () => {
+  const hass = new FakeHass();
+  const api = new HelperApi(hass, "helper");
+  hass.responses.adopt_device = { device_id: "meter-2", configuration: "meter.yaml", imported: false };
+  await expect(api.adoptDevice("meter-1")).rejects.toThrow("response is invalid");
+  hass.responses.adopt_device = { device_id: "meter-1", configuration: null, imported: false };
+  await expect(api.adoptDevice("meter-1")).rejects.toThrow("response is invalid");
+  await expect(api.adoptDevice("meter-1", true)).resolves.toEqual(hass.responses.adopt_device);
+  hass.responses.adopt_device = { device_id: "meter-1", configuration: "meter.yaml", imported: true };
+  await expect(api.adoptDevice("meter-1", true)).rejects.toThrow("response is invalid");
+});
