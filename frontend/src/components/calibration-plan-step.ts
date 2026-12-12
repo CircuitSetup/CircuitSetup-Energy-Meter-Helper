@@ -1,3 +1,4 @@
+import { visualCalibration, type CalibrationVisualContext } from "./calibration-visual";
 import { html, type TemplateResult } from "lit";
 import type { CalibrationPlan } from "../workflow-model";
 
@@ -8,9 +9,10 @@ export function calibrationPlanStep(
   runtimeOnly: boolean,
   busy: boolean,
   proceed: () => void = () => undefined,
+  visual?: CalibrationVisualContext,
 ): TemplateResult {
   return html`<section class="step-content" aria-labelledby="calibration-plan-heading" aria-busy=${busy ? "true" : "false"}>
-    <h2 id="calibration-plan-heading">Choose calibration</h2>
+    <h2 id="calibration-plan-heading">Choose calibration</h2>${visualCalibration(visual)}
     <p>Choose whether to keep existing calibration or calibrate selected measurements.</p>
     ${runtimeOnly ? html`<section class="info-band" aria-label="Runtime-only capabilities">
       <strong>Meter connected to Home Assistant.</strong>

@@ -25,7 +25,7 @@ it("renders names only and action-specific labels without configuration controls
   render(ctInventoryStep(data, actions()), root);
   expect(root.querySelectorAll("input")).toHaveLength(1);
   expect(root.querySelector("select, details")).toBeNull();
-  expect(root.querySelector("[data-action=continue]")?.textContent).toBe("Save Home Assistant names");
+  expect(root.querySelector("[data-action=continue]")?.textContent?.trim()).toBe("Save Home Assistant names");
   render(ctInventoryStep({ ...data, busy: true }, actions()), root);
   expect(root.querySelector("[data-action=continue]")?.textContent).toContain("Saving Home Assistant names…");
 });

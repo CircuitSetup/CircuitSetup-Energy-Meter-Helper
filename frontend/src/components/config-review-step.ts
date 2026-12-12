@@ -1,4 +1,4 @@
-import { html, type TemplateResult } from "lit";
+import { html, nothing, type TemplateResult } from "lit";
 import type { ConfigurationImpact, MeterConfigurationRequest, TotalsInventory, TransactionStatus } from "../types";
 import { sourceFormula } from "../total-graph";
 
@@ -11,7 +11,9 @@ export function configReview(
   impact: ConfigurationImpact | null = null,
   totals: TotalsInventory | null = null,
   unchanged = false,
+  semantic: TemplateResult | typeof nothing | null = null,
 ): TemplateResult {
+  const settings = status?.changes.length ? html`<table aria-label="Changed settings"><thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead><tbody>${status.changes.map((change) => html`<tr><td>${change.key}</td><td>${change.old_value ?? "Not previously set"}</td><td>${change.new_value}</td></tr>`)}</tbody></table>` : nothing;
   const diff = (status?.redacted_diff || (unchanged ? "No configuration file changes." : "No reviewed configuration changes yet.")).split(/\r?\n/);
   const diffLine = (line: string) => {
     const kind = line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
@@ -34,8 +36,10 @@ export function configReview(
     <section class="review-region" aria-labelledby="review-heading">
       <h2 id="review-heading">Review changes</h2>
       ${unchanged ? html`<p>Review the configuration before confirming the unchanged file.</p>`
-        : html`<p class="warning-band">Firmware changes can alter Home Assistant entity names and keys. Review every change before Apply.</p>`}
-      ${status?.changes.length ? html`<table aria-label="Changed settings"><thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead><tbody>${status.changes.map((change) => html`<tr><td>${change.key}</td><td>${change.old_value ?? "Not previously set"}</td><td>${change.new_value}</td></tr>`)}</tbody></table>` : ""}
+        : html`<p class="warning-band">Firmware edits can change entity IDs. Check dashboards, automations and energy history after installation.</p>`}
+      ${semantic ?? nothing}
+      ${settings !== nothing && semantic && semantic !== nothing ? html`<details><summary>Changed settings and technical keys</summary>
+        <div class="review-table">${settings}</div></details>` : settings}
       ${configuration ? html`<details class="full-configuration"><summary>Full configuration</summary>
         <h3>Meter</h3>
         <dl class="status-list"><div><dt>Electrical profile</dt><dd>${configuration.meter.electrical_system.replaceAll("_", " ")} · ${configuration.meter.line_frequency_hz} Hz</dd></div><div><dt>Reporting interval</dt><dd>${configuration.meter.update_interval_s} seconds</dd></div><div><dt>Friendly name</dt><dd>${configuration.meter.friendly_name}</dd></div></dl>

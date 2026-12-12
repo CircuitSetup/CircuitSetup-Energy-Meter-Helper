@@ -178,7 +178,23 @@ export const panelStyles = css`
   .diff-line.added { background: color-mix(in srgb, var(--success) 14%, var(--surface)); }
   .diff-line.removed { background: color-mix(in srgb, var(--danger) 14%, var(--surface)); }
   .status-list, .summary-list { display: grid; gap: 8px; }
-  .confirmation-actions { display: flex; gap: 12px; margin-top: 20px; }
+  .confirmation-actions { display: flex; gap: 12px; min-width: 0; }
+  .confirmation-actions button { white-space: normal; min-width: 0; }
+  .action-footer:has(.confirmation-actions) { gap: 10px; }
+  .install-stages { display: flex; flex-wrap: wrap; padding: 0; gap: 6px; list-style: none; }
+  .install-stages li { padding: 3px 9px; border: 1px solid var(--border); border-radius: var(--radius-small); }
+  .install-stages [aria-current="step"] { color: var(--on-accent); background: var(--accent); font-weight: 600; }
+  .review-changes { overflow-wrap: anywhere; }
+  .review-changes h3 { margin: 16px 0 4px; }
+  .review-changes ul { margin: 0; padding-inline-start: 18px; }
+  .review-table { overflow: auto; }
+  .review-table td { overflow-wrap: anywhere; }
+  .measurement-evidence article { margin: 8px 0; border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; background: var(--surface); }
+  .measurement-evidence h4 { margin: 0; }
+  .measurement-evidence dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 8px; }
+  .measurement-evidence dt { color: var(--muted); }
+  .measurement-evidence dd { font-weight: 500; margin: 0; overflow-wrap: anywhere; }
+  .measurement-evidence ul { columns: 220px; }
   .check-row { display: flex; align-items: center; gap: 10px; }
   .meter-settings-grid, .voltage-reference-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; max-width: 860px; }
   .meter-settings-grid label, .voltage-reference-card label { display: grid; gap: 6px; font-weight: var(--ha-font-weight-bold, 700); }

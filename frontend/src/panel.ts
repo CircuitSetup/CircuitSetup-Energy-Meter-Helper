@@ -1,10 +1,18 @@
 import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 
-import { HelperApi, type HomeAssistant } from "./api";
+import { HelperApi, type HomeAssistant, type MeterOverview } from "./api";
+import { labelReviewStep, type LabelReview } from "./components/label-review";
 import { draftKey, readDraft, writeDraft, type DraftRecord, type LabelChange } from "./draft-session";
+import { meterHome, meterStyles, type HomeAction } from "./components/meter-home";
 import { buildInstallStep, canLeaveTransaction } from "./components/build-install-step";
+import "./components/live-readings";
+import { buildCalibrationVisual } from "./components/calibration-live-model";
+import { visualCalibration } from "./components/calibration-visual";
+import { ReadingsFeed } from "./readings-feed";
 import { calibrationPlanStep } from "./components/calibration-plan-step";
-import { changesFromDrafts, circuitConfigurationIsValid, ctInventoryStep, type CtDraft } from "./components/ct-inventory-step";
+import { applyBulkCircuitPatch, changesFromDrafts, circuitConfigurationIsValid, ctInventoryStep,
+  type CtDraft, type CircuitEditorState, type BulkCircuitPatch } from "./components/ct-inventory-step";
+import { editorStyles } from "./components/circuit-editor-styles";
 import { currentStep } from "./components/current-step";
 import { meterSettingsStep } from "./components/meter-settings-step";
 import { espWebInstaller } from "./components/esp-web-installer";
@@ -125,7 +133,7 @@ interface WsError extends Error {
 }
 
 export class CircuitSetupPanel extends LitElement {
-  public static override styles = panelStyles;
+  public static override styles = [panelStyles, editorStyles, meterStyles];
   public static override properties = {
     hass: { attribute: false },
     panel: { attribute: false },
@@ -134,8 +142,15 @@ export class CircuitSetupPanel extends LitElement {
   public hass: HomeAssistant | null = null;
   public panel: PanelConfig | null = null;
   private api: HelperApi | null = null;
+  private accessScope: string | null = null;
   private setup: SetupSnapshot | null = null;
   private step: WorkflowRoute = "setup";
+  private surface: "workflow" | "home" | "live" = "workflow";
+  private homeStart: WorkflowRoute | null = null;
+  private homeHistory: RestartVerificationResult | null = null;
+  private homeBlocked = false;
+  private homeTotals = false;
+  private liveFromCircuits = false;
   private journeyOrigin: JourneyOrigin = "existing_meter";
   private configurationMode: ConfigurationMode | null = null;
   private existingConfigurationChoice: ExistingConfigurationChoice = null;
@@ -152,6 +167,7 @@ export class CircuitSetupPanel extends LitElement {
   private inventory: CtInventory | null = null;
   private transaction: TransactionStatus | null = null;
   private session: SessionStatus | null = null;
+  private readonly readings = new ReadingsFeed(() => this.requestUpdate());
   private stabilityByTarget = new Map<string, StabilityResult>();
   private calibrationByTarget = new Map<string, CalibrationResult>();
   private restartResult: RestartVerificationResult | null = null;
@@ -207,6 +223,8 @@ export class CircuitSetupPanel extends LitElement {
     meterFrequencyTouched: boolean;
     meterNominalVoltageTouched: Set<string>;
   } | null = null;
+  private labelReview: LabelReview | null = null;
+  private overview: MeterOverview | null = null;
   private labelOnly = false;
   private savedLabels = new Map<number, string>();
   private labelEdits = new Map<number, string>();
@@ -214,6 +232,9 @@ export class CircuitSetupPanel extends LitElement {
   private originalDrafts = new Map<number, CtDraft>();
   private storageWarning = false;
   private graphError = "";
+  private search = "";
+  private selectedChannels = new Set<number>();
+  private totalsOpen = false;
   private error = "";
   private announcement = "";
   private firmwareIndex: FirmwareIndex | null = null;
@@ -253,6 +274,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   public override disconnectedCallback(): void {
+    this.readings.stop();
     ++this.connectionGeneration;
     ++this.operationGeneration;
     ++this.transactionSubscriptionScope;
@@ -282,8 +304,27 @@ export class CircuitSetupPanel extends LitElement {
     super.disconnectedCallback();
   }
 
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    if (!(changed.has("hass") || changed.has("panel"))) return;
+    const scope = JSON.stringify([this.hass?.user?.id, this.panel?.config.entry_id]);
+    if (this.accessScope !== null && scope !== this.accessScope) {
+      ++this.connectionGeneration;
+      this.clearSetupSubscription();
+      this.selectDevice(null);
+      this.api = null;
+      this.setup = null;
+      this.step = "setup";
+      this.pendingAction = "";
+      this.error = this.announcement = "";
+    }
+    this.accessScope = scope;
+  }
+
   protected override updated(changed: PropertyValues<this>): void {
     if ((changed.has("hass") || changed.has("panel")) && this.isConnected) void this.ensureApi(this.connectionGeneration);
+    const streaming = this.surface === "live" || this.surface === "workflow"
+      && ["calibration-plan", "voltage", "current"].includes(this.step);
+    if (this.isConnected) this.readings.sync(this.api, streaming && this.overview ? this.selectedDeviceId : null);
     if (!this.error) this.lastFocusedError = "";
     if (this.error && this.error !== this.lastFocusedError) {
       this.lastFocusedError = this.error;
@@ -357,7 +398,7 @@ export class CircuitSetupPanel extends LitElement {
     this.setup = snapshot;
     this.setupDeviceIds = new Set(snapshot.devices.map((device) => device.entry_id));
     if (this.pendingAction) { this.requestUpdate(); return; }
-    if (this.step !== "setup" || this.topology) return this.requestUpdate();
+    if (this.surface !== "workflow" || this.step !== "setup" || this.topology) return this.requestUpdate();
     if (this.selectedDeviceId || this.existingSearchComplete || this.existingInspection) return this.requestUpdate();
     const bound = snapshot.devices.find(device => device.entry_id === snapshot.bound_device_id);
     if (bound) { void this.configureDevice(bound.entry_id); return; }
@@ -481,6 +522,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private resetCalibrationRun(): void {
+    this.readings.tracker.clear();
     this.calibrationMeterSettings = null;
     this.calibrationInventory = null;
     this.safetyAcknowledged = false;
@@ -510,6 +552,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private selectDevice(deviceId: string | null): void {
+    this.readings.stop();
     ++this.operationGeneration;
     this.inspectionToken = null;
     this.inspectionTargetId = null;
@@ -518,6 +561,11 @@ export class CircuitSetupPanel extends LitElement {
     this.clearSubscription("session");
     const isNewInstall = deviceId !== null && deviceId === this.newInstallDeviceId;
     this.selectedDeviceId = deviceId;
+    this.surface = "workflow";
+    this.homeStart = null;
+    this.homeHistory = null;
+    this.homeBlocked = false;
+    this.homeTotals = false;
     this.existingCandidates = [];
     this.existingSearchComplete = false;
     this.existingInspection = null;
@@ -536,12 +584,17 @@ export class CircuitSetupPanel extends LitElement {
     this.reviewCorrection = null;
     this.session = null;
     this.drafts = new Map();
+    this.labelReview = null;
+    this.overview = null;
     this.labelOnly = false;
     this.labelEdits.clear();
     this.savedLabels.clear();
     this.originalDrafts.clear();
     this.previousDraft = null;
     this.storageWarning = false;
+    this.search = "";
+    this.selectedChannels.clear();
+    this.totalsOpen = false;
     this.graphError = "";
     this.meterSettingsDraft = null;
     this.meterConfiguration = null;
@@ -703,6 +756,9 @@ export class CircuitSetupPanel extends LitElement {
       this.fail(new Error(), "That workflow step is not available for the selected meter.");
       return;
     }
+    this.surface = "workflow";
+    if (step !== "ct") this.labelReview = null;
+    if (step !== "ct") this.totalsOpen = false;
     if (step === "calibration-plan") this.calibrationPlan = null;
     this.step = step;
     this.error = "";
@@ -717,6 +773,10 @@ export class CircuitSetupPanel extends LitElement {
 
   private back(): void {
     if (this.navigationBusy()) return;
+    if (this.homeStart === this.step && !this.transaction && !this.session && this.overview) {
+      this.showHome();
+      return;
+    }
     if (this.step === "calibration-plan" && this.skipCircuitChanges) {
       this.calibrationPlan = null;
       this.navigate("ct");
@@ -939,6 +999,8 @@ export class CircuitSetupPanel extends LitElement {
       this.existingInspection = null;
       this.announcement = runtimeOnly ? "Meter selected for calibration." : "Meter imported into ESPHome Builder.";
       this.showTopologyResult(result);
+      await this.loadOverview(api, deviceId, generation);
+      if (!owns()) return;
       fallback = "Saved work could not be loaded.";
       await this.restoreActiveWork(api, deviceId, generation);
     } catch (error) {
@@ -980,6 +1042,116 @@ export class CircuitSetupPanel extends LitElement {
     throw new Error("helper rebind timed out");
   }
 
+  private async loadOverview(api: HelperApi, deviceId: string, generation: number): Promise<void> {
+    try {
+      const overview = await api.getMeterOverview(deviceId);
+      if (!this.ownsOperation(generation, api, deviceId)) return;
+      this.overview = overview;
+      this.savedLabels = new Map(overview.ha_labels.flatMap(({channel, name}) =>
+        name ? [[channel, name] as const] : []));
+    } catch {
+      // Older integrations do not provide a meter overview. Their setup flow is still usable.
+    }
+  }
+
+  private showHome(blocked = false): void {
+    this.homeBlocked = blocked;
+    this.surface = "home";
+    this.homeStart = null;
+    this.homeTotals = false;
+    this.totalsOpen = false;
+    this.skipCircuitChanges = false;
+    this.labelOnly = false;
+    this.labelReview = null;
+    this.existingConfigurationChoice = null;
+    this.calibrationPlan = null;
+    this.search = "";
+    this.selectedChannels.clear();
+    this.focusHeading = true;
+    if (!blocked) this.error = "";
+    this.requestUpdate();
+  }
+
+  private homeAction(action: HomeAction): void {
+    if (this.navigationBusy() || !this.selectedDeviceId) return;
+    if (action === "retry") { void this.configureDevice(this.selectedDeviceId); return; }
+    if (action === "choose") { this.returnToSetup(); return; }
+    if (this.homeBlocked || this.previousDraft && action !== "live") return;
+    if (action === "live") {
+      this.liveFromCircuits = false;
+      this.surface = "live";
+      this.focusHeading = true;
+      this.requestUpdate();
+      return;
+    }
+    const legacy = this.configurationMode === "legacy_editable";
+    if (action === "calibrate") {
+      if (legacy) this.existingConfigurationChoice = "calibrate_only";
+      this.skipCircuitChanges = this.configurationMode !== "runtime_only" && this.hasCanonicalChanges();
+      this.homeStart = "calibration-plan";
+    } else if (legacy) this.homeStart = "legacy-review";
+    else if (action === "configure-meter" || !this.meterProfileConfirmed) this.homeStart = "meter";
+    else {
+      this.homeTotals = this.totalsOpen = action === "totals";
+      this.homeStart = "ct";
+      this.board = 0;
+    }
+    this.navigate(this.homeStart);
+  }
+
+  private renderHome(): TemplateResult {
+    const title = this.setup?.devices.find(item => item.entry_id === this.selectedDeviceId)?.title;
+    const edits = this.meterConfiguration && this.sourceMeterConfiguration ? this.editorState() : null;
+    return html`<main class="meter-home">
+      <div class="product-title">CircuitSetup Energy Meter Helper</div>
+      <h1 id="step-heading" tabindex="-1">${title ?? "Energy meter"}</h1>
+      ${this.error ? html`<div class="error-panel" role="alert" tabindex="-1">${this.error}</div>` : nothing}
+      ${this.previousDraftNotice()}
+      ${this.storageWarning ? html`<p class="warning-band">Tab storage is unavailable. Keep this panel open until you save your edits.</p>` : nothing}
+      ${meterHome({overview: this.overview!, mode: this.workflowContext().configurationMode,
+        channels: this.topology?.ct_count, authority: this.homeHistory?.source_authority,
+        meterEdits: edits?.meterCount ?? 0, nameEdits: edits?.labelCount ?? 0,
+        busy: this.navigationBusy(), blocked: this.homeBlocked, stale: Boolean(this.previousDraft),
+        devices: this.setup?.devices.length ?? 0 }, action => this.homeAction(action))}
+      <div class="sr-status" role="status">${this.announcement}</div>
+    </main>`;
+  }
+
+  private async returnAfterFinish(message: string): Promise<void> {
+    const deviceId = this.overview && this.selectedDeviceId;
+    this.pendingAction = "";
+    this.selectDevice(null);
+    this.navigate("setup");
+    this.announcement = message;
+    if (deviceId) await this.configureDevice(deviceId);
+  }
+
+  private renderReadings(): TemplateResult {
+    const writable = this.configurationMode === "helper_managed" && !!this.meterConfiguration
+      && this.meterProfileConfirmed && !this.previousDraft;
+    const inventory = this.sourceMeterConfiguration?.meter ?? this.inventory;
+    return html`<main class="meter-home">
+      <div class="product-title">CircuitSetup Energy Meter Helper</div>
+      <h1 id="step-heading" tabindex="-1">Live readings</h1>
+      ${!writable ? html`<p class="info-band">Read only. Naming circuits requires a confirmed, editable configuration.</p>` : nothing}
+      <csem-live-readings .snapshot=${this.readings.snapshot} .inventory=${inventory}
+        .ctCount=${this.topology!.ct_count} .writable=${writable} .error=${this.readings.error}
+        @back=${() => this.liveFromCircuits ? this.navigate("ct") : this.showHome()}
+        @confirm-circuits=${(event: CustomEvent<{ channels: number[]; name: string }>) => {
+          if (!writable || !this.readings.snapshot?.connected || this.readings.error) return;
+          const { channels, name } = event.detail;
+          if (!name.trim() || !channels.length || channels.length > 2 || new Set(channels).size !== channels.length
+            || channels.some(ct => !this.drafts.has(ct))) return;
+          this.labelOnly = false;
+          channels.forEach((ct, i) => this.updateDraft(ct, {name: name.trim() + (channels.length === 2 ? ` L${i + 1}` : "")}));
+          if (!this.liveFromCircuits) this.homeStart = "ct";
+          this.navigate("ct");
+          void this.focusChannel(channels[0]!);
+          this.announcement = "Names added to the meter draft. Review before saving.";
+        }}></csem-live-readings>
+    </main>`;
+  }
+
   private async loadTopology(): Promise<void> {
     if (!this.api || !this.selectedDeviceId) return;
     const api = this.api; const deviceId = this.selectedDeviceId; const generation = ++this.operationGeneration;
@@ -996,9 +1168,16 @@ export class CircuitSetupPanel extends LitElement {
         if (!this.ownsOperation(generation, api, deviceId)) return;
         this.setMeterConfiguration(configuration);
       }
+      await this.loadOverview(api, deviceId, generation);
+      if (!this.ownsOperation(generation, api, deviceId)) return;
       fallback = "Saved work could not be loaded.";
       await this.restoreActiveWork(api, deviceId, generation);
     }, () => fallback, () => this.ownsOperation(generation, api, deviceId));
+    if (!this.ownsOperation(generation, api, deviceId) || !this.error) return;
+    if (!this.overview) await this.loadOverview(api, deviceId, generation);
+    if (this.ownsOperation(generation, api, deviceId) && this.overview && !this.session && !this.transaction) {
+      this.showHome(true);
+    }
   }
 
   private async restoreActiveWork(api: HelperApi, deviceId: string, generation: number): Promise<void> {
@@ -1018,8 +1197,11 @@ export class CircuitSetupPanel extends LitElement {
     if (this.configurationMode === "legacy_editable"
       && this.existingConfigurationChoice === null
       && (this.session || this.calibrationHandoff || this.restartResult)) this.existingConfigurationChoice = "calibrate_only";
+    const canOpenHome = this.overview && this.journeyOrigin === "existing_meter"
+      && !this.error && !topologyMismatch(this.topology);
     if (!this.transaction && !this.session && !this.restartResult) {
       this.restoreDraft();
+      if (canOpenHome) { this.showHome(!this.overview!.connected); return; }
       if (!this.error && !topologyMismatch(this.topology)) {
         if (this.configurationMode === "runtime_only") this.navigate("calibration-plan");
         else if (this.meterConfiguration) this.navigate(this.configurationMode === "legacy_editable" ? "legacy-review" : "meter");
@@ -1032,6 +1214,20 @@ export class CircuitSetupPanel extends LitElement {
       if (this.transaction?.state === "verified" && this.transaction.purpose.startsWith("offset_")) {
         this.transaction = null; this.transactionPurpose = null;
       }
+    }
+    if (canOpenHome && (!this.transaction || ["verified", "rolled_back"].includes(this.transaction.state))
+      && (!this.session || this.session.state === "verified" && !this.session.has_pending_calibration && !this.session.gain_recovery)
+      && !this.offsetRecoveryPending() && !(this.session && this.restartResult?.source_handoff_available)
+      && !(this.restartResult?.source_handoff_firmware_installed && this.restartResult.source_authority !== "configuration")) {
+      this.homeHistory = this.restartResult;
+      this.restartResult = null;
+      this.session = null;
+      this.transaction = null;
+      this.transactionPurpose = null;
+      this.calibrationHandoff = false;
+      this.restoreDraft();
+      this.showHome(!this.overview!.connected);
+      return;
     }
     this.receiveGainSession(this.session, true);
     this.navigate(resumeWorkflowRoute(this.workflowContext()));
@@ -1357,6 +1553,96 @@ export class CircuitSetupPanel extends LitElement {
     }]));
   }
 
+  private editorState(): CircuitEditorState {
+    const initial = this.sourceMeterConfiguration?.meter.configuration;
+    const current = this.meterConfiguration!.configuration;
+    const changed = current.channels.filter((ct, i) =>
+      JSON.stringify(ct) !== JSON.stringify(initial?.channels[i])).map(ct => ct.channel);
+    const other = (["meter","power_quality","status_fields","default_totals","automatic_totals","aggregates","totals_change_intent"] as const)
+      .filter(key => JSON.stringify(current[key]) !== JSON.stringify(initial?.[key]));
+    return {
+      search: this.search, selected: [...this.selectedChannels],
+      dirtyChannels: this.labelOnly ? [...this.labelEdits.keys()] : changed,
+      meterCount: changed.length + other.length, labelCount: this.labelEdits.size,
+      hasEdits: !!(changed.length || other.length || this.labelEdits.size),
+      showLive: Boolean(this.overview && !this.labelOnly && this.topology),
+      validationState: this.labelOnly ? "ready" : this.totalGraphState === "invalid" ? "failed" : this.totalGraphState,
+      validationError: this.graphError,
+    };
+  }
+
+  private undoChannel(channel: number): void {
+    if (this.labelOnly) {
+      this.labelEdits.delete(channel);
+      this.saveDraft();
+      this.requestUpdate();
+      return;
+    }
+    const original = this.originalDrafts.get(channel);
+    const saved = this.sourceMeterConfiguration?.meter.configuration.channels[channel - 1];
+    const configuration = this.meterConfiguration?.configuration;
+    if (!original || !saved || !configuration) return;
+    this.drafts = new Map(this.drafts).set(channel, { ...original });
+    this.updateCircuitConfiguration({ ...configuration, channels: configuration.channels.map(ct =>
+      ct.channel === channel ? { ...saved, voltage_reference_id: ct.voltage_reference_id } : ct) });
+  }
+
+  private discardEdits(): void {
+    const source = this.sourceMeterConfiguration?.meter;
+    if (!source) return;
+    this.labelEdits.clear();
+    this.selectedChannels.clear();
+    this.search = "";
+    this.packageOptionsTouched = false;
+    this.setMeterConfiguration(structuredClone(source));
+    this.saveDraft(true);
+    this.announcement = "All local edits discarded.";
+    this.requestUpdate();
+  }
+
+  private applyBulk(channels: number[], patch: BulkCircuitPatch): void {
+    if (this.labelOnly || !this.inventory || !this.meterConfiguration || this.navigationBusy()) return;
+    const configuration = this.meterConfiguration.configuration;
+    if (patch.enabled === false) {
+      const affected = configuration.aggregates.filter(total => total.sources.some(source =>
+        source.kind === "channel" && channels.includes(source.channel)));
+      if (affected.length) {
+        this.fail(null, `Remove selected CTs from ${affected.map(total => total.name).join(", ")} before marking them unused.`);
+        return;
+      }
+    }
+    const next = applyBulkCircuitPatch(this.inventory, this.drafts, configuration, channels, patch);
+    this.drafts = next.drafts;
+    this.selectedChannels.clear();
+    this.error = "";
+    this.updateCircuitConfiguration(next.configuration);
+  }
+
+  private async focusChannel(channel: number, field = "name"): Promise<void> {
+    this.board = Math.floor((channel - 1) / 6);
+    this.search = "";
+    this.totalsOpen = false;
+    if (field !== "name") this.updateDraft(channel, { expanded: true });
+    this.requestUpdate();
+    await this.updateComplete;
+    const input = this.shadowRoot?.querySelector<HTMLElement>(`[aria-label="CT${channel} ${field}"]`);
+    const details = input?.closest("details");
+    if (details) details.open = true;
+    input?.focus();
+    input?.scrollIntoView?.({block:"center"});
+  }
+
+  private changeSearch(value: string): void {
+    this.search = value;
+    const term = value.trim().toLowerCase();
+    if (term) {
+      const match = [...this.visibleDrafts()].find(([channel, draft]) =>
+        `ct${channel}` === term || String(channel) === term || draft.name.toLowerCase().includes(term));
+      if (match) this.board = Math.floor((match[0] - 1) / 6);
+    }
+    this.requestUpdate();
+  }
+
   private saveDraft(meterSaved = false): void {
     const source = this.sourceMeterConfiguration?.meter;
     const key = this.storageKey();
@@ -1421,7 +1707,7 @@ export class CircuitSetupPanel extends LitElement {
     const current = this.drafts.get(channel);
     if (!current) return;
     this.drafts = new Map(this.drafts).set(channel, { ...current, ...patch });
-    if (Object.keys(patch).every((key) => key === "expanded")) return this.requestUpdate();
+    if (Object.keys(patch).every((key) => key === "expanded" || key === "technicalExpanded")) return this.requestUpdate();
     if (this.meterConfiguration && !this.labelOnly) {
       const draft = { ...current, ...patch };
       if (draft.preserveExistingGain && this.meterConfiguration.configuration.channels
@@ -1480,7 +1766,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private hasUnsupportedCalibrationChanges(): boolean {
-    if (this.calibrationInventory) return false;
+    if (this.calibrationInventory || this.skipCircuitChanges && this.completedWithoutChanges) return false;
     const meter = this.meterConfiguration;
     if (!meter) return false;
     const intent = meter.configuration.totals_change_intent;
@@ -1725,6 +2011,54 @@ export class CircuitSetupPanel extends LitElement {
     (unsubscribe) => { this.transactionUnsub = unsubscribe; });
   }
 
+  private async reviewLabels(replace = false): Promise<void> {
+    const api = this.api, deviceId = this.selectedDeviceId, meter = this.meterConfiguration;
+    if (!api || !deviceId || !meter || this.navigationBusy()) return;
+    const request = { device_id: deviceId, plan_id: meter.plan_id, source_sha256: meter.source_sha256,
+      changes: this.labelChanges(), replace_custom_names: replace };
+    const generation = ++this.operationGeneration;
+    const current = () => this.ownsOperation(generation, api, deviceId);
+    this.pendingAction = "session";
+    this.requestUpdate();
+    await this.run(async () => {
+      const preview = await api.previewHaLabels(request);
+      if (!current()) return;
+      this.labelReview = { request, preview, results: null };
+      this.focusHeading = true;
+    }, "Could not verify these names. Check the meter connection and review the names again.", current);
+    if (!current()) return;
+    if (this.error) this.labelReview = null;
+    this.pendingAction = "";
+    this.requestUpdate();
+  }
+
+  private async applyLabels(): Promise<void> {
+    const review = this.labelReview, api = this.api, deviceId = this.selectedDeviceId;
+    if (!api || !deviceId || !review || this.navigationBusy() || review.results) return;
+    const generation = ++this.operationGeneration;
+    const current = () => this.ownsOperation(generation, api, deviceId);
+    this.pendingAction = "labels";
+    this.requestUpdate();
+    await this.run(async () => {
+      const results = await api.applyHaLabels(review.request, review.preview);
+      if (!current()) return;
+      review.results = results;
+      for (const {channel, name} of review.request.changes) {
+        const saved = results.filter(row => row.channel === channel && row.state === "updated");
+        if (saved.some(row => row.metric === "amps")) this.savedLabels.set(channel, name);
+        if (saved.length && !results.some(row => row.channel === channel && row.state === "failed")) {
+          this.labelEdits.delete(channel);
+        }
+      }
+      this.saveDraft();
+      this.focusHeading = true;
+    }, "Could not confirm the saved names. Review the current sensor names before retrying.", current);
+    if (!current()) return;
+    if (this.error) this.labelReview = null;
+    this.pendingAction = "";
+    this.requestUpdate();
+  }
+
   private async continueFromCt(): Promise<void> {
     this.skipCircuitChanges = false;
     if (!this.api || !this.inventory || !this.selectedDeviceId || this.pendingAction) return;
@@ -1735,6 +2069,7 @@ export class CircuitSetupPanel extends LitElement {
     if (!this.labelOnly && this.meterConfiguration && this.hasCanonicalChanges()) return this.previewCanonicalConfiguration();
     const labels = this.labelChanges();
     if (this.labelOnly && labels.length) {
+      if (this.meterConfiguration) return this.reviewLabels();
       const api = this.api; const deviceId = this.selectedDeviceId; const inventory = this.inventory;
       const generation = ++this.operationGeneration;
       this.pendingAction = "session";
@@ -1751,7 +2086,8 @@ export class CircuitSetupPanel extends LitElement {
       if (this.error) return;
     }
     if (!this.labelOnly && this.meterConfiguration && this.hasCanonicalChanges()) return this.previewCanonicalConfiguration();
-    this.skipCircuitChanges = this.labelOnly && this.hasCanonicalChanges();
+    this.skipCircuitChanges = this.labelOnly && !!this.meterConfiguration
+      && (this.canonicalConfigurationChanged || this.hasCanonicalChanges());
     this.navigate("calibration-plan");
   }
 
@@ -1965,6 +2301,7 @@ export class CircuitSetupPanel extends LitElement {
       if (!fresh.capabilities.configuration_authoritative) throw new Error("Fresh configuration is not authoritative");
       this.packageOptionsTouched = false;
       this.setMeterConfiguration(fresh);
+      this.saveDraft(true);
       this.verifiedMeterConfiguration = this.configurationInstalled ? fresh : null;
       this.canonicalConfigurationChanged = false;
       this.error = "";
@@ -2046,6 +2383,14 @@ export class CircuitSetupPanel extends LitElement {
         this.calibrationHandoff = this.transaction?.purpose === "save_calibration";
         this.transactionPurpose = this.transaction?.purpose ?? null;
         this.restartResult = active.verified_calibration;
+        if (this.overview && this.restartResult?.verification_id === this.homeHistory?.verification_id
+          && !(this.session && this.restartResult?.source_handoff_available)) this.restartResult = null;
+        if (this.overview && this.transaction && ["verified", "rolled_back"].includes(this.transaction.state)
+          && !this.restartResult?.source_handoff_available && !this.restartResult?.source_handoff_firmware_installed) {
+          this.transaction = null;
+          this.transactionPurpose = null;
+          this.calibrationHandoff = false;
+        }
         if (this.transaction) {
           this.navigate(resumeWorkflowRoute(this.workflowContext()));
           await this.subscribeTransaction(this.connectionGeneration);
@@ -2063,10 +2408,17 @@ export class CircuitSetupPanel extends LitElement {
         if (this.session) {
           await this.refreshOffsetRecovery(api, generation, true);
           if (!this.ownsOperation(generation, api, deviceId)) return;
-          this.receiveGainSession(this.session, true);
-          this.navigate(resumeWorkflowRoute(this.workflowContext()));
-          await this.subscribeSession(this.connectionGeneration);
-          return;
+          if (this.overview && this.session.state === "verified" && !this.session.has_pending_calibration
+            && !this.session.gain_recovery && !this.offsetRecoveryPending() && !this.restartResult) {
+            await api.closeSession(this.session.session_id);
+            if (!this.ownsOperation(generation, api, deviceId)) return;
+            this.session = null;
+          } else {
+            this.receiveGainSession(this.session, true);
+            this.navigate(resumeWorkflowRoute(this.workflowContext()));
+            await this.subscribeSession(this.connectionGeneration);
+            return;
+          }
         }
         const session = await api.startSession(deviceId, plan);
         if (!this.ownsOperation(generation, api, deviceId) || session.device_id !== deviceId) return;
@@ -2116,19 +2468,14 @@ export class CircuitSetupPanel extends LitElement {
     if (this.hasUnsupportedCalibrationChanges()) { this.explainCalibrationConfigurationConflict(); return; }
     if (this.pendingAction) return;
     if (!this.api) { this.fail(new Error(), "Calibration session could not be closed. Summary remains available; retry Finish."); return; }
-    if (!this.session) {
-      this.selectDevice(null);
-      this.navigate("setup");
-      this.announcement = message;
-      return;
-    }
+    if (!this.session) return this.returnAfterFinish(message);
     const api = this.api; const deviceId = this.selectedDeviceId; const sessionId = this.session.session_id;
     const generation = ++this.operationGeneration;
     this.pendingAction = "finish"; this.requestUpdate();
     await this.run(async () => {
       await api.closeSession(sessionId);
       if (!this.ownsOperation(generation, api, deviceId) || this.session?.session_id !== sessionId) return;
-      this.selectDevice(null); this.pendingAction = ""; this.navigate("setup"); this.announcement = message;
+      await this.returnAfterFinish(message);
     }, "Calibration session could not be closed. Summary remains available; retry Finish.",
     () => this.ownsOperation(generation, api, deviceId));
     if (this.ownsOperation(generation, api, deviceId)) { this.pendingAction = ""; this.requestUpdate(); }
@@ -2487,6 +2834,7 @@ export class CircuitSetupPanel extends LitElement {
           for (const { referenceId, value } of voltageReferences) {
             const results = await api.calibrateVoltage(sessionId, referenceId, value, true);
             if (!this.ownsOperation(generation, api, deviceId) || this.session?.session_id !== sessionId) return;
+            this.readings.tracker.markVoltageCompleted(results.map(result => result.group_key), this.readings.snapshot);
             results.forEach((result) => updated.set(`voltage:${result.group_key}`, result));
             this.calibrationByTarget = new Map(updated);
             this.requestUpdate();
@@ -2505,7 +2853,10 @@ export class CircuitSetupPanel extends LitElement {
             })));
         if (!this.ownsOperation(generation, api, deviceId) || this.session?.session_id !== sessionId) return;
         const updated = new Map(this.calibrationByTarget);
-        currentReferences.forEach((item) => updated.set(`current:${item.channel}`, result));
+        currentReferences.forEach(item => {
+          this.readings.tracker.markCompleted(`current:${item.channel}`, this.readings.snapshot);
+          updated.set(`current:${item.channel}`, result);
+        });
         this.calibrationByTarget = updated;
         const session = await api.getSession(sessionId);
         if (!this.ownsOperation(generation, api, deviceId) || session.session_id !== sessionId || session.device_id !== deviceId) return;
@@ -2557,10 +2908,52 @@ export class CircuitSetupPanel extends LitElement {
       ?? `${referenceId === "secondary" ? "Secondary" : "Main"} voltage (all boards)`;
   }
 
-  private voltageReferenceComplete(referenceId: string): boolean {
-    const groups = (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references.find((reference) => reference.reference_id === referenceId)?.group_keys
+  private calibrationProgress() {
+    const volts = this.liveCalibration("voltage", true);
+    const amps = this.liveCalibration("current", true);
+    if (!volts || !amps) return undefined;
+    return { ...amps, progress: [...(volts.progress ?? []), ...(amps.progress ?? [])] };
+  }
+
+  private liveCalibration(target: "voltage" | "current", summary = false) {
+    if (!this.overview || !this.topology) return undefined;
+    const voltageReferences = (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references
+      ?? this.voltageReferenceIds().map(reference_id => ({ reference_id, label: this.voltageReferenceLabel(reference_id),
+        group_keys: this.referenceGroups(reference_id) }));
+    const verified = new Set<string>();
+    for (const [key, result] of this.calibrationByTarget) {
+      const instance = result.gain_evidence?.instance_id;
+      if (instance && this.restartResult?.groups.some(group => group.instance_id === instance)) verified.add(key);
+    }
+    const visual = buildCalibrationVisual({
+      target, snapshot: this.readings.snapshot, ctCount: this.topology.ct_count,
+      tracker: this.readings.tracker, results: this.calibrationByTarget, stability: this.stabilityByTarget,
+      currentReferences: this.currentReferences, voltageReferences, voltageValues: this.voltageReferences, verified,
+    });
+    if (summary) {
+      const finished = this.step === "summary";
+      const skipped = target === "current" ? this.currentSkipped : this.voltageSkipped;
+      const progress = visual.progress!.map(item => {
+        if (item.state !== "remaining" || !finished) return item;
+        if (skipped) return { ...item, state: "skipped" as const };
+        return { ...item, state: "unchanged" as const };
+      });
+      return { ...visual, measurements: [], progress };
+    }
+    const start = Math.floor((this.channel - 1) / 3) * 3;
+    return { ...visual, measurements: target === "current"
+      ? visual.measurements!.slice(start, start + 3)
+      : visual.measurements!.filter((_, index) => this.voltageReferenceIds().includes(voltageReferences[index]!.reference_id)) };
+  }
+
+  private referenceGroups(referenceId: string): string[] {
+    return (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references.find((reference) => reference.reference_id === referenceId)?.group_keys
       ?? Array.from({ length: this.topology?.group_count ?? 2 }, (_, index) => this.groupKey(index))
         .filter((_, index) => this.topology?.voltage_layout !== "two_voltages" || index % 2 === (referenceId === "secondary" ? 1 : 0));
+  }
+
+  private voltageReferenceComplete(referenceId: string): boolean {
+    const groups = this.referenceGroups(referenceId);
     return groups.every((group) => this.calibrationByTarget.get(`voltage:${group}`)?.state === "applied_pending_restart_verification");
   }
 
@@ -2856,6 +3249,11 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private stepBody(): TemplateResult {
+    if (this.step === "ct" && this.labelReview) return labelReviewStep(this.labelReview, this.navigationBusy(), {
+      back: () => { this.labelReview = null; this.navigate("ct"); },
+      review: replace => void this.reviewLabels(replace),
+      apply: () => void this.applyLabels(),
+    });
     if (this.step === "setup") return html`${setupDeviceStep({ snapshot: this.setup,
       addonCount: this.addonCount,
       connection: this.connection,
@@ -2900,11 +3298,12 @@ export class CircuitSetupPanel extends LitElement {
       this.configurationMode ?? "helper_managed", this.packageCapabilities,
     );
     if (this.step === "ct" && this.inventory) return ctInventoryStep({ inventory: this.inventory,
+      ...(this.meterConfiguration ? {editor: this.editorState(), totalsOnly: this.totalsOpen, totalsFromHome: this.homeTotals} : {}),
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
       board: this.board,
       drafts: this.visibleDrafts(),
-      actionLabel: this.labelOnly && this.labelEdits.size ? "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
-      busyLabel: this.labelOnly ? "Saving Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
+      actionLabel: this.labelOnly && this.labelEdits.size ? this.meterConfiguration ? "Review Home Assistant names" : "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
+      busyLabel: this.labelOnly ? "Checking Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
       blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
       labelOnly: this.labelOnly,
       busy: this.pendingAction === "session",
@@ -2931,12 +3330,43 @@ export class CircuitSetupPanel extends LitElement {
         ${!this.legacyCircuitSemanticsConfirmed ? html`<p class="info-band" role="status">Review and confirm used/unused channels and circuit roles to enable Continue.</p>` : nothing}
         <label class="check-row legacy-semantics"><input type="checkbox" aria-label="I reviewed used/unused channels and circuit roles" .checked=${this.legacyCircuitSemanticsConfirmed} @change=${(event: Event) => { this.legacyCircuitSemanticsConfirmed = (event.target as HTMLInputElement).checked; if (this.legacyCircuitSemanticsConfirmed && this.meterConfiguration) this.updateCircuitConfiguration(this.meterConfiguration.configuration); else this.requestUpdate(); }} />I reviewed used/unused channels and circuit roles.</label>
         ${this.meterConfiguration?.warnings.includes("legacy_generic_totals_unmanaged") ? html`<p class="warning-band" role="status">Existing generic totals are unmanaged and stay unchanged unless reviewed migration replaces them.</p>` : nothing}` : nothing }, { setBoard: (board) => { this.board = board; this.requestUpdate(); },
+      editorSearch: value => this.changeSearch(value),
+      toggleSelection: channel => {
+        if (!this.selectedChannels.delete(channel)) this.selectedChannels.add(channel);
+        this.requestUpdate();
+      },
+      fixChannel: (channel, field) => void this.focusChannel(channel, field),
+      undoChannel: channel => this.undoChannel(channel),
+      discardAll: () => this.discardEdits(),
+      applyBulk: (channels, patch) => this.applyBulk(channels, patch),
+      retryValidation: () => {
+        this.error = "";
+        this.totalGraphState = "pending";
+        this.requestUpdate();
+        void this.refreshTotalGraph(this.meterConfiguration!.configuration);
+      },
+      openLive: () => {
+        this.liveFromCircuits = true;
+        this.surface = "live";
+        this.focusHeading = true;
+        this.requestUpdate();
+      },
+      openTotals: () => { this.totalsOpen = true; this.navigate("ct"); },
       update: (channel, patch) => this.updateDraft(channel, patch),
-      back: () => this.back(),
+      back: () => {
+        if (this.totalsOpen && this.homeTotals) this.showHome();
+        else if (this.totalsOpen) { this.totalsOpen = false; this.navigate("ct"); }
+        else this.back();
+      },
       review: () => void this.continueFromCt(),
       updateConfiguration: (configuration) => this.updateCircuitConfiguration(configuration),
       disableChannel: (channel) => this.disableCircuit(channel),
-      setLabelOnly: value => { this.labelOnly = value; this.requestUpdate(); },
+      setLabelOnly: value => {
+        this.labelOnly = value;
+        this.selectedChannels.clear();
+        this.search = "";
+        this.requestUpdate();
+      },
       ...(this.hasCanonicalChanges() ? { skip: () => { this.skipCircuitChanges = true; this.navigate("calibration-plan"); } } : {}) });
     if (this.step === "save-calibration" && !this.transaction && this.offsetRecoveryPending()) return offsetPersistence({
       offsetFinalization: this.offsetFinalization, restartResult: this.restartResult,
@@ -2950,6 +3380,7 @@ export class CircuitSetupPanel extends LitElement {
     if (this.step === "install-configuration" || this.step === "save-calibration") return buildInstallStep({ purpose: this.transaction?.purpose ?? (this.step === "save-calibration" ? "save_calibration" : "install_configuration"),
       status: this.transaction,
       configuration: this.meterConfiguration?.configuration ?? null,
+      sourceMeter: this.sourceMeterConfiguration?.meter ?? null,
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
       reviewBackBusy: this.pendingAction === "review-back",
       correctionPending: this.reviewCorrection !== null,
@@ -2967,7 +3398,7 @@ export class CircuitSetupPanel extends LitElement {
       (value) => { this.safetyAcknowledged = value; this.requestUpdate(); }, () => void this.acknowledgeSafety(), () => void this.cancelSession(), () => this.back(), this.pendingAction === "safety");
     if (this.step === "calibration-plan") return calibrationPlanStep(this.calibrationPlan,
       plan => { this.calibrationPlan = plan; this.requestUpdate(); }, () => this.back(),
-      this.workflowContext().configurationMode === "runtime_only", this.navigationBusy(), () => void this.continueCalibrationPlan());
+      this.workflowContext().configurationMode === "runtime_only", this.navigationBusy(), () => void this.continueCalibrationPlan(), this.calibrationProgress());
     if (this.step === "offset") return offsetStep({topology: this.topology,
       session: this.session,
       board: this.board,
@@ -2993,7 +3424,7 @@ export class CircuitSetupPanel extends LitElement {
       continueOffset: () => this.continueOffset()});
     if (this.step === "voltage") return html`${(this.calibrationMeterSettings ?? this.meterSettingsDraft)?.warnings.includes("slow_interval_extends_calibration") ? html`<div class="warning-band" role="status">This meter uses a ${(this.calibrationMeterSettings ?? this.meterSettingsDraft)!.update_interval_s}-second update interval. Calibration takes longer; keep the reference stable until each check finishes.</div>` : nothing}${voltageStep(this.topology, this.session, this.board, this.voltageReferenceIds().map((id, index) => this.voltageReferences instanceof Map ? this.voltageReferences.get(id) ?? 0 : this.voltageReferences[index] ?? 0), this.voltageReferenceIds().map((id) => this.voltageReferenceLabel(id)), this.stabilityFor("voltage"), this.voltageResultsForBoard(), this.navigationBusy(),
       (value) => { this.board = value; this.requestUpdate(); },
-       (index, value) => { const id = this.voltageReferenceIds()[index]; if (id) this.voltageReferences = new Map(this.voltageReferences).set(id, value); this.requestUpdate(); }, () => void this.checkStability("voltage"), () => void this.calibrate("voltage"), () => void this.reconnectSession(), () => void this.cancelSession(), this.selectedVoltageReferences().length > 0 && this.gainTargetAllowed("voltage", this.selectedVoltageReferences().map(item => item.referenceId)))}
+       (index, value) => { const id = this.voltageReferenceIds()[index]; if (id) this.voltageReferences = new Map(this.voltageReferences).set(id, value); this.requestUpdate(); }, () => void this.checkStability("voltage"), () => void this.calibrate("voltage"), () => void this.reconnectSession(), () => void this.cancelSession(), this.selectedVoltageReferences().length > 0 && this.gainTargetAllowed("voltage", this.selectedVoltageReferences().map(item => item.referenceId)), this.liveCalibration("voltage"))}
       ${this.calibrationContinuation("voltage")}
        <footer class="action-footer offset-footer"><button class="secondary" ?disabled=${this.navigationBusy() || this.session?.gain_recovery} @click=${() => this.back()}>Back</button>
         <button class="primary" ?disabled=${this.calibrationContinuationBlocked("voltage")} @click=${() => { this.voltageSkipped = !this.hasCompletedCalibration("voltage"); this.navigate("current"); }}>${this.calibrationContinueLabel("voltage")}</button></footer>`;
@@ -3003,7 +3434,7 @@ export class CircuitSetupPanel extends LitElement {
       (channel, value) => { const references = new Map(this.currentReferences); if (value === null || !Number.isFinite(value) || value <= 0) references.delete(channel); else references.set(channel, value); this.currentReferences = references; this.requestUpdate(); },
       (value) => { this.reportingMultiplier = value; this.requestUpdate(); },
        () => void this.checkStability("current"), () => void this.calibrate("current"), () => void this.reconnectSession(), () => void this.cancelSession(), this.navigationBusy(),
-       this.gainTargetAllowed("current", this.currentReferenceEntries().map(item => String(item.channel))))}
+       this.gainTargetAllowed("current", this.currentReferenceEntries().map(item => String(item.channel))), this.liveCalibration("current"))}
       ${this.calibrationContinuation("current")}
        <footer class="action-footer offset-footer"><button class="secondary" ?disabled=${this.navigationBusy() || this.session?.gain_recovery} @click=${() => this.back()}>Back</button>
         <button class="primary" ?disabled=${this.calibrationContinuationBlocked("current")} @click=${() => { this.currentSkipped = !this.hasCompletedCalibration("current"); void this.finishCurrent(); }}>${this.finishBusy ? "Finishing…" : this.calibrationContinueLabel("current")}</button></footer>`;
@@ -3067,6 +3498,8 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   public override render(): TemplateResult {
+    if (this.surface === "live" && this.topology) return this.renderReadings();
+    if (this.surface === "home" && this.overview) return this.renderHome();
     const context = this.workflowContext();
     const phases = workflowPhases(context, this.step);
     const activePhase = phases.find((phase) => phase.status === "current");
@@ -3084,7 +3517,7 @@ export class CircuitSetupPanel extends LitElement {
             ? summaryOutcome({ configurationMode: this.workflowContext().configurationMode,
               legacyChoice: this.existingConfigurationChoice, completedWithoutChanges: this.completedWithoutChanges,
               configurationInstalled: this.configurationInstalled, restart: this.restartResult, verifiedConfiguration: this.verifiedMeterConfiguration !== null }).heading
-            : ROUTE_LABELS[this.step]}</h1>
+            : this.labelReview && this.step === "ct" ? "Home Assistant names" : this.totalsOpen ? "Manage totals" : ROUTE_LABELS[this.step]}</h1>
           ${substeps.length ? html`<nav class="calibration-subprogress" aria-label="Calibration progress"><ol>
             ${substeps.map((substep, index) => html`<li class=${substep.status}
               aria-current=${substep.status === "current" ? "step" : nothing}>
@@ -3104,6 +3537,7 @@ export class CircuitSetupPanel extends LitElement {
               ?disabled=${this.totalGraphState === "pending"} @click=${() => void this.refreshInstalledConfiguration()}>Retry totals inventory refresh</button>` : nothing}
           ${this.topology && this.step !== "setup" ? html`<p class="info-band selected-meter" role="status"><strong>${this.setup?.devices.find(device => device.entry_id === this.selectedDeviceId)?.title ?? "Selected meter"}</strong> · ${this.topology.ct_count} CTs · Hardware checked</p>` : nothing}
           ${this.stepBody()}
+          ${this.step === "summary" && (this.completedWithoutChanges || this.calibrationByTarget.size) ? visualCalibration(this.calibrationProgress()) : nothing}
           ${!["setup", "legacy-review", "meter", "voltage", "current", "summary"].includes(this.step) ? technicalDetails(this.topology, this.session, this.transaction, this.stabilityByTarget, this.calibrationByTarget, this.restartResult, this.completedWithoutChanges) : nothing}
           <div class="sr-status" role="status" aria-live="polite">${this.announcement}</div>
         </main>

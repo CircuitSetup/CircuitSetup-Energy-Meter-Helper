@@ -1,3 +1,5 @@
+import { parseMeterReadings, type MeterReadings } from "./live-data";
+import type { LabelChange } from "./draft-session";
 import type {
   ActiveWork,
   BoardPackageOptions,
@@ -972,6 +974,120 @@ function activeWork(value: unknown, label: string, expected: MeterTopology): Act
   return value as ActiveWork;
 }
 
+export interface MeterOverview {
+  device_id: string;
+  connected: boolean;
+  connection_generation: number;
+  firmware_version: string | null;
+  configuration_filename: string | null;
+  last_verified_calibration_at: string | null;
+  ha_labels: ChannelName[];
+}
+interface ChannelName { channel: number; name: string | null }
+export interface LabelRequest {
+  device_id: string;
+  source_sha256: string;
+  plan_id: string;
+  changes: LabelChange[];
+  replace_custom_names: boolean;
+}
+interface LabelTarget {
+  channel: number;
+  entity_id: string;
+  metric: string;
+  old_name: string;
+  new_name: string;
+  custom_name: boolean;
+}
+export interface LabelPreview {
+  preview_id: string;
+  changes: LabelTarget[];
+  skipped: Array<{ channel: number; metric: string; reason: "unproven_identity" | "custom_name_preserved" | "unchanged" }>;
+  channel_names: ChannelName[];
+}
+export type LabelResult = LabelTarget & { state: "updated" | "failed"; reason: "registry_update_failed" | null };
+
+function channelNumber(value: unknown): number {
+  const ct = integer(value, "channel");
+  if (ct < 1 || ct > 42) throw new Error("Invalid CT");
+  return ct;
+}
+
+function channelNames(value: unknown): void {
+  const seen = new Set<number>();
+  for (const item of array(value, "channel names", 42)) {
+    const name = record(item, "channel name");
+    exactKeys(name, ["channel", "name"], "channel name");
+    const ct = channelNumber(name.channel);
+    if (seen.has(ct)) throw new Error("Duplicate CT");
+    seen.add(ct);
+    string(name.name, "name", true);
+  }
+}
+
+function overview(value: unknown, deviceId: string): MeterOverview {
+  const item = record(value, "meter overview");
+  exactKeys(item, ["device_id", "connected", "connection_generation", "firmware_version",
+    "configuration_filename", "last_verified_calibration_at", "ha_labels"], "meter overview");
+  if (item.device_id !== deviceId || integer(item.connection_generation, "generation") < 0) throw new Error("Wrong device");
+  boolean(item.connected, "connected");
+  string(item.firmware_version, "firmware", true);
+  string(item.configuration_filename, "filename", true);
+  const date = string(item.last_verified_calibration_at, "verified", true);
+  if (date && !Number.isFinite(Date.parse(date))) throw new Error("Invalid verification date");
+  channelNames(item.ha_labels);
+  return value as MeterOverview;
+}
+
+const targetKeys = ["channel", "metric", "entity_id", "old_name", "new_name", "custom_name"] as const;
+function labelPreview(value: unknown, request: LabelRequest): LabelPreview {
+  const item = record(value, "label preview");
+  exactKeys(item, ["preview_id", "changes", "skipped", "channel_names"], "label preview");
+  if (!/^[0-9a-f]{32}$/.test(id(item.preview_id, "preview"))) throw new Error("Invalid preview id");
+  channelNames(item.channel_names);
+  const ids = new Set<string>();
+  for (const key of ["changes", "skipped"]) {
+    for (const raw of array(item[key], key, 420)) {
+      const row = record(raw, key);
+      const ct = channelNumber(row.channel);
+      const requested = request.changes.find(change => change.channel === ct);
+      if (!requested) throw new Error("Unexpected channel");
+      string(row.metric, "metric");
+      if (key === "skipped") {
+        exactKeys(row, ["channel", "metric", "reason"], key);
+        enumeration(row.reason, new Set(["custom_name_preserved", "unproven_identity", "unchanged"]), "skip reason");
+        continue;
+      }
+      exactKeys(row, targetKeys, key);
+      const entity = string(row.entity_id, "entity")!;
+      string(row.old_name, "old name");
+      if (!entity.startsWith("sensor.") || ids.has(entity)
+        || !string(row.new_name, "new name")!.startsWith(requested.name + " ")
+        || boolean(row.custom_name, "custom") && !request.replace_custom_names) throw new Error("Unexpected rename");
+      ids.add(entity);
+    }
+  }
+  return value as LabelPreview;
+}
+
+function labelResults(value: unknown, preview: LabelPreview): LabelResult[] {
+  const item = record(value, "label results");
+  exactKeys(item, ["mode", "results", "partial_failure"], "label results");
+  const results = array(item.results, "results", 420);
+  if (item.mode !== "home_assistant_labels" || results.length !== preview.changes.length) throw new Error("Missing rename result");
+  let partial = false;
+  results.forEach((raw, index) => {
+    const row = record(raw, "result");
+    exactKeys(row, [...targetKeys, "state", "reason"], "result");
+    if (targetKeys.some(key => row[key] !== preview.changes[index]![key])) throw new Error("Unexpected rename result");
+    enumeration(row.state, new Set(["updated", "failed"]), "rename state");
+    if (row.reason !== (row.state === "failed" ? "registry_update_failed" : null)) throw new Error("Unexpected rename status");
+    partial ||= row.state === "failed";
+  });
+  if (partial !== item.partial_failure) throw new Error("Inconsistent rename status");
+  return results as LabelResult[];
+}
+
 export class HelperApi {
   public constructor(
     private readonly hass: HomeAssistant,
@@ -985,6 +1101,7 @@ export class HelperApi {
     field = "",
     allowChangeKey = false,
     activeWork = false,
+    groupedLabels = false,
   ): void {
     if (depth > 8) throw new Error("payload nesting is too deep");
     if (Array.isArray(value)) {
@@ -1016,7 +1133,10 @@ export class HelperApi {
       if (key.toLowerCase() !== "raw_gain_ct" && PRIVATE_FIELD.test(key)) {
         throw new Error(`private field ${key} refused`);
       }
-      if (transactionStatus && key === "changes" && Array.isArray(item)) {
+      if (groupedLabels && depth === 0 && ["changes", "skipped", "results"].includes(key) && Array.isArray(item)) {
+        if (item.length > 420) throw new Error("Too many label targets");
+        for (const target of item) this.assertPublicPayload(target, false, depth + 2);
+      } else if (transactionStatus && key === "changes" && Array.isArray(item)) {
         if (item.length > 100) throw new Error("unsafe collection changes refused");
         for (const change of item) this.assertPublicPayload(change, false, depth + 2, "", true);
       } else {
@@ -1043,6 +1163,7 @@ export class HelperApi {
       "",
       false,
       ["get_active_work", "preview_offset_preparation", "preview_offset_finalization"].includes(operation),
+      operation === "preview_ha_labels" || operation === "set_ha_labels" && "preview_id" in data,
     );
     return validator(result);
   }
@@ -1154,6 +1275,18 @@ export class HelperApi {
     this.call("preview_total_graph", (value) => totalGraphPreview(value, "preview_total_graph", planId, sourceSha256, configuration), {
       device_id: deviceId, plan_id: planId, source_sha256: sourceSha256, configuration,
     });
+  public getMeterOverview = (deviceId: string) =>
+    this.call("get_meter_overview", value => overview(value, deviceId), { device_id: deviceId });
+
+  public subscribeMeterReadings = (deviceId: string, callback: (readings: MeterReadings) => void) =>
+    this.subscribe("subscribe_meter_readings", { device_id: deviceId }, parseMeterReadings, callback);
+
+  public previewHaLabels = (request: LabelRequest) =>
+    this.call("preview_ha_labels", value => labelPreview(value, request), { ...request });
+
+  public applyHaLabels = (request: LabelRequest, preview: LabelPreview) =>
+    this.call("set_ha_labels", value => labelResults(value, preview), { ...request, preview_id: preview.preview_id });
+
   public setHaLabels = (deviceId: string, planId: string, sourceSha256: string, changes: Array<{ channel: number; name: string }>) =>
     this.call("set_ha_labels", (value) => value as LabelUpdateResult, {
       device_id: deviceId, plan_id: planId, source_sha256: sourceSha256, changes,

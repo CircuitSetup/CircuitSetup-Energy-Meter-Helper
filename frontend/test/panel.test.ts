@@ -61,8 +61,9 @@ it("renders purpose-specific configuration installation controls", () => {
   render(buildInstallStep({ purpose: "install_configuration", status: status }, { apply: noop, compile: noop, install: noop, rollback: noop, back: noop, continueFlow: noop }), host);
   expect(host.textContent).toContain("Install meter configuration");
   expect(host.textContent).toContain("Save and validate configuration");
-  expect(host.textContent).not.toContain("Build firmware");
-  expect(host.textContent).not.toContain("Install on meter");
+  expect(host.querySelector(".install-stages")?.textContent).toContain("Build firmware");
+  expect(host.querySelector(".install-stages")?.textContent).toContain("Install on meter");
+  expect([...host.querySelectorAll("button.primary")].map(button => button.textContent)).toEqual(["Save and validate configuration"]);
   expect(host.querySelector("details pre")?.getAttribute("aria-label")).toBe("Configuration file diff");
   expect(host.querySelector("details")?.textContent).not.toContain("source_checked");
 
@@ -297,6 +298,18 @@ const mount = async (hass: HomeAssistant) => {
   return panel;
 };
 
+async function openTotalsForTest(panel: CircuitSetupPanel): Promise<void> {
+  const button = [...panel.shadowRoot!.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent?.trim() === "Configure totals");
+  button?.click();
+  await panel.updateComplete;
+}
+
+async function openCircuitsForTest(panel: CircuitSetupPanel): Promise<void> {
+  const button = [...panel.shadowRoot!.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent?.trim() === "Back to circuits");
+  button?.click();
+  await panel.updateComplete;
+}
+
 const text = (panel: CircuitSetupPanel) => panel.shadowRoot?.textContent ?? "";
 
 describe("explicit totals adoption and migration transactions", () => {
@@ -328,12 +341,15 @@ describe("explicit totals adoption and migration transactions", () => {
 
   it("keeps detected total controls read-only until explicit adoption without load-time mutation", async () => {
     const { panel, state, calls } = await prepare();
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="Overall meter total Watts"]')?.disabled).toBe(true);
     expect(calls.some((message) => /preview|apply/.test(String(message.type)))).toBe(false);
+    await openTotalsForTest(panel);
     [...panel.shadowRoot!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === "Adopt managed totals")?.click();
     await tick(); await panel.updateComplete;
     expect(state.meterConfiguration.configuration.totals_change_intent?.adopt_managed_totals).toBe(true);
     expect(state.meterConfiguration.capabilities.native_totals_writable).toBe(false);
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="Overall meter total Watts"]')?.disabled).toBe(false);
   });
 
@@ -344,8 +360,10 @@ describe("explicit totals adoption and migration transactions", () => {
     Object.assign(state, { journeyOrigin: "existing_meter", existingConfigurationChoice: "manage_with_helper" });
     state.setMeterConfiguration(meter);
     panel.requestUpdate(); await panel.updateComplete;
+    await openTotalsForTest(panel);
     [...panel.shadowRoot!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === "Adopt managed totals")!.click();
     await tick(); await panel.updateComplete;
+    await openCircuitsForTest(panel);
     const proceed = panel.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="continue"]')!;
     const confirmation = panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="I reviewed used/unused channels and circuit roles"]')!;
     expect(proceed.disabled).toBe(true);
@@ -708,7 +726,9 @@ describe("server-authoritative total graph", () => {
         measurement_method: "direct", energy_mode: "consumption", outputs: { watts: true, amps: false, kwh: true }, origin: "advanced" };
       state.updateCircuitConfiguration({ ...state.meterConfiguration.configuration, aggregates: [parent] });
       await panel.updateComplete;
+    await openTotalsForTest(panel);
       expect(panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="New parent: Issued child"]')?.disabled).toBe(false);
+    await openCircuitsForTest(panel);
       expect(panel.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="continue"]')?.disabled).toBe(true);
       const configuration = state.meterConfiguration.configuration;
       if (change === "role" || change === "enabled") state.updateCircuitConfiguration({ ...configuration,
@@ -721,7 +741,9 @@ describe("server-authoritative total graph", () => {
       if (change === "hash") state.meterConfiguration = { ...state.meterConfiguration, source_sha256: "different-hash" };
       if (change === "connection") state.connectionGeneration++;
       panel.requestUpdate(); await panel.updateComplete;
+    await openTotalsForTest(panel);
       expect(panel.shadowRoot!.querySelector('[aria-label="New parent: Issued child"]')).toBeNull();
+    await openCircuitsForTest(panel);
       expect(panel.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="continue"]')?.disabled).toBe(true);
       expect(state.totalGraphState).toBe("pending");
     });
@@ -749,12 +771,14 @@ describe("server-authoritative total graph", () => {
       meterConfiguration: typeof response; totalGraphState: string; step: string };
     state.selectedDeviceId = "meter-1"; state.setMeterConfiguration(response); panel.showInventory(response);
     await panel.updateComplete;
+    await openCircuitsForTest(panel);
     expect(panel.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="continue"]')!.disabled).toBe(false);
     state.updateCircuitConfiguration({ ...response.configuration, channels: response.configuration.channels.map((channel) => ({ ...channel, role: "branch" })),
       meter: { ...response.configuration.meter, friendly_name: "Edited meter" } });
     await state.continueFromCt(); await panel.updateComplete;
     expect(writes).toEqual([]);
     expect(state.step).toBe("ct");
+    await openCircuitsForTest(panel);
     expect(panel.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="continue"]')!.disabled).toBe(true);
     resolveGraph({ plan_id: response.plan_id, source_sha256: response.source_sha256,
       automatic_candidates: [], automatic_totals: [], stale_automatic_total_settings: [off],
@@ -763,6 +787,7 @@ describe("server-authoritative total graph", () => {
     await tick(); await panel.updateComplete;
     expect(state.totalGraphState).toBe("ready");
     expect(text(panel).includes("43 Helper-managed measurements")).toBe(true);
+    await openCircuitsForTest(panel);
     expect(panel.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="continue"]')!.disabled).toBe(false);
     await state.continueFromCt();
     expect(writes).toHaveLength(1);
@@ -822,12 +847,15 @@ describe("server-authoritative total graph", () => {
     expect(state.totalGraphState).toBe("ready");
     expect(state.meterConfiguration.configuration.channels[0]!.role).toBe("solar");
     expect(text(panel).includes("43 Helper-managed measurements")).toBe(true);
+    await openTotalsForTest(panel);
     expect(text(panel).includes("Restored solar")).toBe(true);
     if (packageTouched) {
       pending[0]!.resolve({ ...preview, automatic_candidates: [], automatic_totals: [], configuration_impact: fresh.configuration_impact });
       await tick(); await panel.updateComplete;
+      await openCircuitsForTest(panel);
       expect(text(panel).includes("43 Helper-managed measurements")).toBe(true);
-      expect(text(panel).includes("Restored solar")).toBe(true);
+      await openTotalsForTest(panel);
+    expect(text(panel).includes("Restored solar")).toBe(true);
     }
   });
 
@@ -839,7 +867,9 @@ describe("server-authoritative total graph", () => {
     const panel = await mount(makeHass({ setup_status: { state: "no_device", devices: [] } }));
     const state = panel as unknown as { setMeterConfiguration(value: typeof response): void };
     state.setMeterConfiguration(response); panel.showInventory(response); await panel.updateComplete;
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelector('[data-action="add-aggregate"]')).toBeNull();
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelector<HTMLFieldSetElement>('[aria-label="Preserved total aggregate"]')!.disabled).toBe(true);
     expect(text(panel).includes("Preserved total")).toBe(true);
   });
@@ -850,13 +880,17 @@ describe("server-authoritative total graph", () => {
     const state = panel as unknown as { setMeterConfiguration(value: typeof response): void; meterConfiguration: typeof response };
     state.setMeterConfiguration(response); panel.showInventory(response); await panel.updateComplete;
 
+    await openTotalsForTest(panel);
     const overall = panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="Overall meter total Watts"]')!;
     expect(text(panel)).not.toContain("Updating total graph");
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelectorAll(".default-total-card")).toHaveLength(1);
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.textContent!.indexOf("Default meter totals")).toBeLessThan(panel.shadowRoot!.textContent!.indexOf("Suggested circuit totals"));
     expect(text(panel)).toContain("Suggested circuit totals");
     overall.click(); await panel.updateComplete;
     expect(state.meterConfiguration.configuration.default_totals.overall.watts).toBe(false);
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelectorAll(".default-total-card")).toHaveLength(1);
   });
 
@@ -900,6 +934,7 @@ describe("server-authoritative total graph", () => {
     state.selectedDeviceId = "meter-1"; state.setMeterConfiguration(meter); panel.showInventory(meter);
     await panel.updateComplete;
 
+    await openTotalsForTest(panel);
     panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="Main Board total Amps"]')!.click();
     await tick();
     await state.continueFromCt();
@@ -908,7 +943,9 @@ describe("server-authoritative total graph", () => {
 
     await state.backFromBuild(); await panel.updateComplete;
     expect(state.step).toBe("ct");
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="Main Board total Amps"]')!.checked).toBe(true);
+    await openTotalsForTest(panel);
     panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="Main Board total Amps"]')!.click();
     await tick();
     await state.continueFromCt();
@@ -985,8 +1022,10 @@ describe("server-authoritative total graph", () => {
       channels: state.meterConfiguration.configuration.channels.map((channel) => ({ ...channel, name, role: channel.channel <= 2 ? name === "reappear" ? "grid" : "branch" : channel.role })) });
     edit("older"); edit("newer"); await panel.updateComplete;
     expect(text(panel)).toContain("Updating total graph");
+    await openCircuitsForTest(panel);
     expect(text(panel)).not.toContain("43 Helper-managed measurements");
     expect(text(panel).includes("Server mains")).toBe(false);
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelectorAll(".default-total-card")).toHaveLength(1);
     expect(pending).toHaveLength(2);
     const preview = { plan_id: response.plan_id, source_sha256: response.source_sha256,
@@ -995,6 +1034,7 @@ describe("server-authoritative total graph", () => {
       graph: { native_visibility: [], ordered_nodes: [], leaf_channels: {}, independent_overlap_warnings: [] } };
     state.updateCircuitConfiguration({ ...state.meterConfiguration.configuration });
     pending[1]!.resolve(preview); await tick(); await panel.updateComplete;
+    await openCircuitsForTest(panel);
     expect(text(panel)).toContain("43 Helper-managed measurements");
     expect(state.meterConfiguration.configuration.automatic_totals).toEqual([]);
     pending[0]!.resolve({ ...preview, automatic_candidates: [candidate], automatic_totals: [{ candidate, enabled: true, outputs: off.outputs }],
@@ -1006,8 +1046,11 @@ describe("server-authoritative total graph", () => {
       stale_automatic_total_settings: [] }); await tick();
     expect(state.meterConfiguration.configuration.automatic_totals).toEqual([off]);
     edit("invalid"); pending[3]!.reject(new Error("invalid graph")); await tick(); await panel.updateComplete;
+    await openCircuitsForTest(panel);
     expect(text(panel)).toContain("Total graph unavailable");
+    await openCircuitsForTest(panel);
     expect(text(panel)).not.toContain("43 Helper-managed measurements");
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot!.querySelectorAll(".default-total-card")).toHaveLength(1);
     expect(state.totalGraphPreview).toBeNull();
     edit("old device"); state.selectedDeviceId = "other-meter";
@@ -1369,10 +1412,10 @@ describe("CircuitSetup panel", () => {
     state.canonicalConfigurationChanged = true;
     await panel.updateComplete;
     const buttons = [...panel.shadowRoot!.querySelectorAll<HTMLButtonElement>(".action-footer button")];
-    expect(buttons.map((button) => button.textContent?.trim())).toEqual(["Back", "Continue to calibration with saved settings", "Review configuration changes"]);
-    expect(buttons[1]!.parentElement?.classList.contains("offset-footer")).toBe(true);
-    expect(buttons[2]!.disabled).toBe(true);
-    buttons[1]!.click();
+    expect(buttons.map((button) => button.textContent?.replace(/\s+/g, " ").trim())).toEqual(["Fix CT1", "Back", "Continue to calibration with saved settings", "Review configuration changes"]);
+    expect(buttons[2]!.parentElement?.classList.contains("offset-footer")).toBe(true);
+    expect(buttons[3]!.disabled).toBe(true);
+    buttons[2]!.click();
     await panel.updateComplete;
     expect(state.step).toBe("calibration-plan");
     const start = state.startSession("full", state.skipCircuitChanges);
@@ -1594,6 +1637,7 @@ describe("CircuitSetup panel", () => {
     (panel as unknown as { showInventory: (value: CtInventory) => void }).showInventory(response as unknown as CtInventory);
     await panel.updateComplete;
 
+    await openTotalsForTest(panel);
     const aggregate = panel.shadowRoot?.querySelector('[aria-label="House load aggregate"]');
     expect([...aggregate?.querySelectorAll(".aggregate-channel-group") ?? []].map((group) => group.querySelector("summary")?.textContent)).toEqual(["Main Board", "Add-on 1"]);
     expect(aggregate?.textContent).toContain("CT1 · Kitchen");
@@ -1602,11 +1646,13 @@ describe("CircuitSetup panel", () => {
     expect(aggregate?.textContent).toContain("ESPHome's total_daily_energy");
     expect(aggregate?.textContent).toContain("Two CT Sum uses exactly two CTs");
 
+    await openCircuitsForTest(panel);
     const channelName = panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="CT1 name"]');
     if (!channelName) throw new Error("CT1 name control missing");
     channelName.value = "Updated Kitchen";
     channelName.dispatchEvent(new Event("input"));
     await panel.updateComplete;
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot?.querySelector('[aria-label="House load aggregate"]')?.textContent).toContain("CT1 · Updated Kitchen");
   });
 
@@ -2244,6 +2290,7 @@ describe("CircuitSetup panel", () => {
     expect(state.selectedDeviceId).toBe("meter-1");
     expect(state.verifiedMeterConfiguration).not.toBeNull();
     expect(panel.shadowRoot?.querySelector("h1")?.textContent).toBe("Install Configuration");
+    await openCircuitsForTest(panel);
     const continueButton = panel.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="continue"]');
     expect(continueButton?.disabled).toBe(false);
     expect(state.pendingAction).toBe("");
@@ -2745,8 +2792,11 @@ describe("CircuitSetup panel", () => {
     }]));
     panel.requestUpdate();
     await panel.updateComplete;
+    await openTotalsForTest(panel);
     expect(panel.shadowRoot?.querySelector('[data-action="add-aggregate"]')).toBeNull();
+    await openTotalsForTest(panel);
     expect(text(panel)).toContain("Aggregate editing unavailable");
+    await openCircuitsForTest(panel);
     const continueButton = panel.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="continue"]');
     expect(continueButton?.disabled).toBe(true);
     panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="I reviewed used/unused channels and circuit roles"]')?.click();
@@ -2857,7 +2907,7 @@ describe("CircuitSetup panel", () => {
       device_id: meter.entry_id, runtime_only: true,
     });
     expect(messages.map(message => String(message.type).split("/").at(-1))).toEqual([
-      "setup_status", "adopt_device", "setup_status", "get_topology", "get_active_work",
+      "setup_status", "adopt_device", "setup_status", "get_topology", "get_meter_overview", "get_active_work",
     ]);
     expect(panel.shadowRoot!.querySelector("[data-action=start-calibration]")).not.toBeNull();
     expect(panel.shadowRoot!.querySelector<HTMLInputElement>('[name=calibration-plan][value=standard]')!.disabled).toBe(false);
@@ -3292,6 +3342,7 @@ describe("CircuitSetup panel", () => {
     const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
     try {
+    await openCircuitsForTest(panel);
       const continueButton = panel.shadowRoot?.querySelector<HTMLButtonElement>(".offset-footer .primary");
       expect(continueButton?.disabled).toBe(false);
       expect(continueButton?.textContent?.trim()).toBe("Continue to Add-on 1");
@@ -4257,7 +4308,7 @@ describe("CircuitSetup panel", () => {
     expect(panel.shadowRoot?.querySelectorAll("[data-group-nav]")).toHaveLength(0);
     expect(Array.from(panel.shadowRoot?.querySelectorAll(".ct-index") ?? [], (item) => item.textContent))
       .toEqual(["CT1", "CT2", "CT3", "CT4", "CT5", "CT6"]);
-    expect(panel.shadowRoot?.querySelector(".row-count")?.textContent).toBe("Showing 1–6 of 42 CTs");
+    expect(panel.shadowRoot?.querySelector(".row-count")?.textContent?.replace(/\s+/g, " ").trim()).toBe("Showing 1–6 of 42 CTs");
     expect(text(panel)).toContain("Choose model");
     expect(panel.shadowRoot?.querySelector<HTMLSelectElement>('select[aria-label="CT2 model"]')?.value).toBe("cs-ct-200a");
 
@@ -4271,7 +4322,7 @@ describe("CircuitSetup panel", () => {
     expect(panel.shadowRoot?.querySelectorAll("[data-ct-row]")).toHaveLength(6);
     expect(Array.from(panel.shadowRoot?.querySelectorAll(".ct-index") ?? [], (item) => item.textContent))
       .toEqual(["CT37", "CT38", "CT39", "CT40", "CT41", "CT42"]);
-    expect(panel.shadowRoot?.querySelector(".row-count")?.textContent).toBe("Showing 37–42 of 42 CTs");
+    expect(panel.shadowRoot?.querySelector(".row-count")?.textContent?.replace(/\s+/g, " ").trim()).toBe("Showing 37–42 of 42 CTs");
   });
 
   it("reloads a stale CT preview while preserving the reviewed draft", async () => {
@@ -4614,6 +4665,7 @@ describe("CircuitSetup panel", () => {
     const results = new Map([["voltage:main_1", completed], ["voltage:main_2", { ...completed, state: "result_outside_tolerance", group_key: "main_2", changed_channels: [], retry_allowed: true }]]);
     state.calibrationByTarget = results;
     panel.showState("voltage"); await panel.updateComplete;
+    await openCircuitsForTest(panel);
     const continueButton = panel.shadowRoot?.querySelector<HTMLButtonElement>(".action-footer .primary");
     expect(continueButton?.disabled).toBe(true);
     continueButton?.click(); await panel.updateComplete;
@@ -4676,6 +4728,7 @@ describe("CircuitSetup panel", () => {
     (panel as unknown as { calibrationPlan: string }).calibrationPlan = "standard";
     panel.showState("current"); await panel.updateComplete;
 
+    await openCircuitsForTest(panel);
     const continueButton = [...panel.shadowRoot?.querySelectorAll<HTMLButtonElement>(".action-footer button") ?? []]
       .find((button) => button.classList.contains("primary"));
     expect(continueButton?.disabled).toBe(false);
@@ -4701,6 +4754,7 @@ describe("CircuitSetup panel", () => {
     state.calibrationByTarget = results;
     (panel as unknown as { calibrationPlan: string }).calibrationPlan = "standard";
     panel.showState("current"); await panel.updateComplete;
+    await openCircuitsForTest(panel);
     const continueButton = () => [...panel.shadowRoot!.querySelectorAll<HTMLButtonElement>(".action-footer button")]
       .find((button) => button.classList.contains("primary"))!;
     expect(continueButton().disabled).toBe(false);
@@ -4970,7 +5024,7 @@ describe("CircuitSetup panel", () => {
     const model = panel.shadowRoot?.querySelector<HTMLSelectElement>('[aria-label="CT1 model"]');
     if (model) { model.value = "custom"; model.dispatchEvent(new Event("change")); }
     await panel.updateComplete;
-    expect([...model?.options ?? []].map((option) => option.textContent)).toContain("Custom Gain");
+    expect([...model?.options ?? []].map((option) => option.textContent?.trim())).toContain("Custom Gain");
     expect(panel.shadowRoot?.querySelector('[aria-label="CT1 custom gain"]')).not.toBeNull();
     expect(panel.shadowRoot?.querySelector('[aria-label="CT1 custom label"]')).toBeNull();
     expect(panel.shadowRoot?.querySelector('[aria-label="CT1 technical details"]')).toBeNull();
@@ -5090,7 +5144,7 @@ describe("CircuitSetup panel", () => {
     await panel.updateComplete;
     expect(panel.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="continue"]')?.disabled).toBe(false);
     expect([...state.drafts.values()].every((draft) => !draft.burdenAcknowledged)).toBe(true);
-    expect(panel.shadowRoot?.querySelector<HTMLOptionElement>('[aria-label="CT3 model"] option:checked')?.textContent).toBe("Custom Gain");
+    expect(panel.shadowRoot?.querySelector<HTMLOptionElement>('[aria-label="CT3 model"] option:checked')?.textContent?.trim()).toBe("Custom Gain");
     for (const patch of [{ customGainCt: 28000 }, { multiplier: 2 }]) {
       const drafts = new Map(state.drafts).set(3, { ...state.drafts.get(3)!, ...patch });
       expect(draftsAreValid(meter, drafts, false, meter.configuration)).toBe(false);
@@ -5117,7 +5171,7 @@ describe("CircuitSetup panel", () => {
     state.updateDraft(3, { customGainCt: 28000 });
     state.totalGraphState = "ready"; await panel.updateComplete;
     expect(panel.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="continue"]')?.disabled).toBe(true);
-    expect(panel.shadowRoot?.querySelectorAll<HTMLDetailsElement>("details.technical-details")[2]?.open).toBe(true);
+    expect(panel.shadowRoot?.querySelectorAll<HTMLDetailsElement>("details.technical-details")[2]?.closest(".circuit-expanded")?.hasAttribute("hidden")).toBe(false);
     panel.shadowRoot?.querySelector<HTMLSelectElement>('[aria-label="CT3 model"]')?.dispatchEvent(new Event("change"));
     state.totalGraphState = "ready"; await panel.updateComplete;
     expect(state.drafts.get(3)?.burdenAcknowledged).toBe(false);

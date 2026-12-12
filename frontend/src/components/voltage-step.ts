@@ -1,3 +1,4 @@
+import { visualCalibration, type CalibrationVisualContext } from "./calibration-visual";
 import { html, type TemplateResult } from "lit";
 import type { CalibrationResult, MeterTopology, SessionStatus, StabilityResult } from "../types";
 import { calibrationEvidence, calibrationProgress, calibrationSourceEvidence, stabilityEvidence } from "./measurement-evidence";
@@ -19,6 +20,7 @@ export function voltageStep(
   reconnect: () => void,
   cancel: () => void,
   calibrationAvailable = true,
+  visual?: CalibrationVisualContext,
 ): TemplateResult {
   const count = references.length;
   const referenceReady = references.some(value => value > 0)
@@ -44,6 +46,7 @@ export function voltageStep(
       <div id="voltage-board-panel" role="tabpanel" aria-labelledby=${`voltage-board-tab-${board}`}>
       <h2>Calibrate Voltage</h2>
       <p>Enter a trusted reference for each voltage to calibrate. Leave other references blank to keep their existing gains.</p>
+      ${visualCalibration(visual)}
       ${calibrationSourceEvidence(session, sourceIds, "Voltage", completedInstanceIds)}
       <div class="reference-block">
         ${Array.from({ length: count }, (_, index) => html`<label>${referenceLabels[index] ?? (count === 1 ? "Trusted instrument" : `Voltage ${index + 1}`)} trusted reference

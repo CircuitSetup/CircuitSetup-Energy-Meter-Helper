@@ -402,8 +402,16 @@ async function mockHomeAssistant(page: Page, options: { addons?: number; outcome
           : options.activeWork === "ready"
             ? { session: session("ready", true, addons, false, "skipped", "standard"), transaction: null, verified_calibration: null }
           : { session: null, transaction: null, verified_calibration: null };
-      else if (operation === "set_ha_labels") result = { mode: "home_assistant_labels",
-        results: [{ channel: 1, state: "updated" }] };
+      else if (operation === "preview_ha_labels" || operation === "set_ha_labels") {
+        const changes = frame.changes as Array<{ channel: number; name: string }>;
+        const targets = changes.flatMap(({channel, name}) => ["amps", "watts"].map(metric => ({
+          channel, metric, entity_id: `sensor.ct${channel}_${metric}`, old_name: `CT${channel} ${metric}`,
+          new_name: `${name} ${metric}`, custom_name: false,
+        })));
+        result = operation === "preview_ha_labels"
+          ? { preview_id: "c".repeat(32), changes: targets, skipped: [], channel_names: changes.map(({channel}) => ({channel, name: null})) }
+          : { mode: "home_assistant_labels", partial_failure: false, results: targets.map(target => ({...target, state: "updated", reason: null})) };
+      }
       else if (operation === "preview_ct_config") {
         if (outcome === "collision") return fail("CT_NAME_COLLISION", "Names resolve to the same entity ID");
         transactionActive = true;
@@ -564,6 +572,22 @@ async function openEntry(page: Page, url = "/test/harness.html"): Promise<void> 
   }
 }
 
+async function showCircuitEditor(page: Page): Promise<void> {
+  const back = page.getByRole("button", { name: "Back to circuits", exact: true });
+  if (await back.isVisible()) await back.click();
+}
+
+async function editCircuit(page: Page, channel: number): Promise<void> {
+  await showCircuitEditor(page);
+  const edit = page.getByRole("button", { name: `Edit CT${channel}`, exact: true });
+  if (await edit.count() && await edit.getAttribute("aria-expanded") !== "true") await edit.click();
+}
+
+async function showTotals(page: Page): Promise<void> {
+  const totals = page.getByRole("button", { name: "Configure totals", exact: true });
+  if (await totals.isVisible()) await totals.click();
+}
+
 async function openInventory(page: Page, url = "/test/harness.html"): Promise<void> {
   await openEntry(page, url);
   await expect(page.getByRole("heading", { name: "Meter Settings", exact: true })).toBeVisible();
@@ -579,18 +603,30 @@ async function openInventory(page: Page, url = "/test/harness.html"): Promise<vo
 test("native board totals feed an advanced parent without raw CT selection", async ({ page }) => {
   const fixture = await totalsFixture(page, "one-addon");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Main Board total Watts", exact: true })).toBeEnabled();
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
   await page.getByRole("button", { name: "Create aggregate total" }).click();
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate name").fill("Whole building");
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate method").selectOption("direct");
+  await showTotals(page);
   await page.getByLabel("Whole building: Main Board total", { exact: true }).check();
+  await showTotals(page);
   await page.getByLabel("Whole building: Add-on 1 total", { exact: true }).check();
+  await showTotals(page);
   await page.getByLabel("Whole building Amps", { exact: true }).check();
+  await showTotals(page);
   await expect(page.getByLabel("Whole building aggregate", { exact: true })).toContainText("Main Board total + Add-on 1 total");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building aggregate", { exact: true })).toContainText("CT1–CT12");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building: CT1", { exact: true })).toBeDisabled();
+  await showTotals(page);
   await expect(page.locator(".default-totals")).toContainText("Off Watts stays hidden in Home Assistant");
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
   const state = await fixture.state();
@@ -621,15 +657,22 @@ async function totalsFixture(page: Page, name: string) {
 for (const name of ["main-only", "one-addon"] as const) test(`totals defaults and independent native switches: ${name}`, async ({ page }) => {
   const fixture = await totalsFixture(page, name);
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await expect(page.locator(".default-total-card")).toHaveCount(name === "main-only" ? 1 : 3);
+  await showTotals(page);
   for (const output of ["Watts", "Amps", "kWh"]) await expect(page.getByRole("switch", { name: `Overall meter total ${output}`, exact: true })).toBeChecked();
   if (name === "one-addon") for (const board of ["Main Board", "Add-on 1"]) for (const output of ["Watts", "Amps", "kWh"])
     await expect(page.getByRole("switch", { name: `${board} total ${output}`, exact: true })).not.toBeChecked();
   page.once("dialog", (dialog) => dialog.accept());
+  await showTotals(page);
   await page.getByRole("switch", { name: "Overall meter total Watts", exact: true }).press("Space");
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Overall meter total Watts", exact: true })).not.toBeChecked();
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Overall meter total kWh", exact: true })).toBeChecked();
+  await showTotals(page);
   await expect(page.locator(".default-totals")).toContainText("Off Watts stays hidden in Home Assistant");
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
   expect((await fixture.state()).proposed_content).toContain("internal: true");
@@ -638,26 +681,45 @@ for (const name of ["main-only", "one-addon"] as const) test(`totals defaults an
 test("CT names suggest a two-pole total only after both legs are identified", async ({ page }) => {
   const fixture = await totalsFixture(page, "main-only");
   await openInventory(page, fixture.url);
+  await showTotals(page);
+  await showCircuitEditor(page);
   await page.getByLabel("CT3 name", { exact: true }).fill("Dryer L1");
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Dryer total", exact: true })).toHaveCount(0);
+  await showCircuitEditor(page);
   await page.getByLabel("CT4 name", { exact: true }).fill("Dryer L2");
+  await showTotals(page);
   const suggestion = page.getByRole("switch", { name: "Create Dryer total", exact: true });
+  await showTotals(page);
   await expect(suggestion).toBeVisible();
+  await showTotals(page);
   await expect(suggestion).not.toBeChecked();
   const suggestedName = page.getByLabel("two-pole-ct3-ct4 suggested total name", { exact: true });
+  await showTotals(page);
   await expect(suggestedName).toHaveValue("Dryer");
   const graphRequestsBeforeClear = (await fixture.state()).frames.filter((frame: Frame) => frame.type.endsWith("/preview_total_graph")).length;
+  await showTotals(page);
   await suggestedName.fill("");
+  await showTotals(page);
   await expect(suggestedName).toHaveValue("");
   await expect.poll(async () => (await fixture.state()).frames.filter((frame: Frame) => frame.type.endsWith("/preview_total_graph")).length).toBe(graphRequestsBeforeClear);
+  await showTotals(page);
   await suggestedName.fill("Workshop");
+  await showTotals(page);
   const renamedSuggestion = page.getByRole("switch", { name: "Create Workshop total", exact: true });
+  await showTotals(page);
   await expect(renamedSuggestion).toBeVisible();
+  await showTotals(page);
   await expect(page.locator(".automatic-total-card").filter({ hasText: "Workshop" })).toContainText("workshopWatts");
+  await showTotals(page);
   await renamedSuggestion.check();
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 role", { exact: true }).selectOption("two_pole");
+  await editCircuit(page, 4);
   await page.getByLabel("CT4 role", { exact: true }).selectOption("two_pole");
+  await showTotals(page);
   await expect(renamedSuggestion).toBeChecked();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
   const content = (await fixture.state()).proposed_content;
@@ -669,25 +731,43 @@ test("CT names suggest a two-pole total only after both legs are identified", as
 test("suggested totals stay reviewable after an advanced total is removed", async ({ page }) => {
   const fixture = await totalsFixture(page, "main-only");
   await openInventory(page, fixture.url);
+  await showTotals(page);
+  await showCircuitEditor(page);
   await page.getByLabel("CT3 name", { exact: true }).fill("Dryer L1");
+  await showCircuitEditor(page);
   await page.getByLabel("CT4 name", { exact: true }).fill("Dryer L2");
+  await showTotals(page);
   const suggestion = page.getByRole("switch", { name: "Create Dryer total", exact: true });
+  await showTotals(page);
   await expect(suggestion).toBeVisible();
+  await showTotals(page);
   await suggestion.check();
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 role", { exact: true }).selectOption("two_pole");
+  await editCircuit(page, 4);
   await page.getByLabel("CT4 role", { exact: true }).selectOption("two_pole");
+  await showTotals(page);
   await expect(suggestion).toBeChecked();
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
   await page.getByRole("button", { name: "Create aggregate total" }).click();
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate name").fill("Service report");
   await page.getByLabel("Main Board channels").locator("summary").click();
+  await showTotals(page);
   await page.getByLabel("Service report: CT1", { exact: true }).check();
+  await showTotals(page);
   await page.getByLabel("Service report: CT2", { exact: true }).check();
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
   page.once("dialog", (dialog) => dialog.accept());
+  await showTotals(page);
   await page.getByRole("button", { name: "Delete total", exact: true }).click();
+  await showTotals(page);
   await expect(page.getByLabel("Service report aggregate", { exact: true })).toHaveCount(0);
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
 });
@@ -697,13 +777,17 @@ test("verified Summary shows public outputs, hidden dependencies, formulas, cove
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await openInventory(page, fixture.url);
+  await showTotals(page);
   page.once("dialog", (dialog) => dialog.accept());
+  await showTotals(page);
   await page.getByRole("switch", { name: "Overall meter total Amps", exact: true }).uncheck();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await page.getByRole("button", { name: "Save and validate configuration" }).click();
   await page.getByRole("button", { name: "Build firmware" }).click();
   await page.getByRole("button", { name: "Install on meter", exact: true }).click();
   await expect(page.getByText("Installed configuration and totals inventory are verified.")).toBeVisible();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await chooseCalibration(page, /Keep existing calibration/);
   await expect(page.locator("#step-heading")).toHaveText("Setup complete");
@@ -749,12 +833,19 @@ test("source-only legacy and runtime-only Summary do not claim verified managed 
 test("automatic off survives role disappearance, verified install and browser reload", async ({ page }) => {
   const fixture = await totalsFixture(page, "automatic-on");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toBeChecked();
+  await showTotals(page);
   await page.getByRole("switch", { name: "Create Mains total", exact: true }).uncheck();
+  await editCircuit(page, 2);
   await page.getByLabel("CT2 role", { exact: true }).selectOption("branch");
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toHaveCount(0);
+  await editCircuit(page, 2);
   await page.getByLabel("CT2 role", { exact: true }).selectOption("grid");
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).not.toBeChecked();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await page.getByRole("button", { name: "Save and validate configuration" }).click();
   await page.getByRole("button", { name: "Build firmware" }).click();
@@ -763,21 +854,31 @@ test("automatic off survives role disappearance, verified install and browser re
   expect((await fixture.state()).stored.configuration.automatic_totals).toEqual([
     { candidate_id: "grid-ct1-ct2", enabled: false, outputs: { watts: true, amps: false, kwh: true } }]);
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).not.toBeChecked();
 });
 
 test("rapid role changes ignore a late automatic preview and gate Continue on the latest graph", async ({ page }) => {
   const frames = await mockHomeAssistant(page, { delayedGraph: true });
   await openInventory(page);
+  await showTotals(page);
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 role", { exact: true }).selectOption("grid");
+  await editCircuit(page, 2);
   await page.getByLabel("CT2 role", { exact: true }).selectOption("grid");
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeDisabled();
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 role", { exact: true }).selectOption("grid");
+  await showTotals(page);
   await expect(page.locator(".automatic-totals")).toContainText("cannot be paired automatically");
   await expect.poll(() => frames.some((frame) => frame.type.endsWith("/preview_total_graph")
     && (frame.response as TotalGraphPreview | undefined)?.automatic_candidates.some((candidate) => candidate.role === "grid"))).toBe(true);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toHaveCount(0);
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   const latest = frames.find((frame) => frame.type.endsWith("/preview_meter_configuration"))!.configuration as MeterConfigurationRequest;
   expect(latest.channels.filter((channel) => channel.role === "grid").map((channel) => channel.channel)).toEqual([1, 2, 3]);
@@ -786,10 +887,16 @@ test("rapid role changes ignore a late automatic preview and gate Continue on th
 test("CT name editing survives repeated delayed previews without moving the viewport", async ({ page }) => {
   const frames = await mockHomeAssistant(page, { delayedGraph: true });
   await openInventory(page);
+  await showTotals(page);
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 role", { exact: true }).selectOption("grid");
+  await editCircuit(page, 2);
   await page.getByLabel("CT2 role", { exact: true }).selectOption("grid");
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toBeVisible();
 
+  await showCircuitEditor(page);
+  await page.setViewportSize({ width: 1280, height: 500 });
   const name = page.getByLabel("CT1 name", { exact: true });
   await name.evaluate((element) => element.scrollIntoView({ block: "center" }));
   const measure = () => name.evaluate((element) => {
@@ -814,7 +921,6 @@ test("CT name editing survives repeated delayed previews without moving the view
     const after = await measure();
     await expect(name).toBeFocused();
     await expect(name).toHaveValue(value);
-    await expect(page.locator(".automatic-totals")).toContainText(`CT1 · ${value}`);
     for (const position of [during, after]) {
       expect(Math.abs(position.top - baseline.top)).toBeLessThan(2);
       expect(Math.abs(position.left - baseline.left)).toBeLessThan(2);
@@ -823,6 +929,8 @@ test("CT name editing survives repeated delayed previews without moving the view
       expect(Math.abs(position.scrollY - baseline.scrollY)).toBeLessThan(2);
     }
   }
+  await showTotals(page);
+  await expect(page.locator(".automatic-totals")).toContainText("CT1 · Kitchen mains final");
   const requests = frames.filter((frame) => frame.type.endsWith("/preview_total_graph"))
     .map((frame) => (frame.configuration as MeterConfigurationRequest).channels.find((channel) => channel.channel === 1)?.name);
   expect(requests).toEqual(expect.arrayContaining(["Kitchen mains", "Kitchen mains revised", "Kitchen mains final"]));
@@ -831,25 +939,42 @@ test("CT name editing survives repeated delayed previews without moving the view
 test("referenced automatic disable uses native confirmation and repairs an invalid parent with keyboard controls", async ({ page }) => {
   const fixture = await totalsFixture(page, "automatic-on");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
   await page.getByRole("button", { name: "Create aggregate total" }).click();
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate name").fill("Service report");
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate method").selectOption("direct");
+  await showTotals(page);
   await expect(page.getByLabel("Service report: Mains", { exact: true })).toBeEnabled();
+  await showTotals(page);
   await page.getByLabel("Service report: Mains", { exact: true }).press("Space");
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
+  await showTotals(page);
   await expect(page.getByLabel("Service report: Mains", { exact: true })).toBeChecked();
   page.once("dialog", (dialog) => dialog.dismiss());
+  await showTotals(page);
   await page.getByRole("switch", { name: "Create Mains total", exact: true }).click();
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toBeChecked();
+  await showTotals(page);
   await expect(page.getByLabel("Service report: Mains", { exact: true })).toBeChecked();
   page.once("dialog", (dialog) => dialog.accept());
+  await showTotals(page);
   await page.getByRole("switch", { name: "Create Mains total", exact: true }).click();
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toHaveCount(0);
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeDisabled();
+  await showTotals(page);
   await expect(page.getByLabel("Service report: Mains", { exact: true })).toHaveCount(0);
+  await showTotals(page);
   await page.getByLabel("Service report: Overall meter total", { exact: true }).press("Space");
+  await showTotals(page);
   await expect(page.getByLabel("Service report: Overall meter total", { exact: true })).toBeChecked();
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
 });
 
@@ -857,17 +982,25 @@ test("nested child formulas block cycles and overlap but allow independent repor
   await page.setViewportSize({ width: 390, height: 844 });
   const fixture = await totalsFixture(page, "child-parent");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await page.locator(".default-totals").scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath("totals-mobile-defaults.png") });
   if (process.env.CSEMH_QA_DIR) await page.screenshot({ path: `${process.env.CSEMH_QA_DIR}/totals-mobile-defaults.png` });
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building aggregate", { exact: true })).toContainText("East + West");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building aggregate", { exact: true })).toContainText("CT1–CT2");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building: Overall meter total", { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("East: Whole building", { exact: true })).toHaveCount(0);
+  await showTotals(page);
   await expect(page.getByLabel("Whole building Feeds into").locator('option[value="east"]')).toHaveAttribute("disabled", "");
   await page.getByRole("button", { name: "Create aggregate total" }).click();
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate name").fill("Independent check");
+  await showTotals(page);
   await page.getByLabel("aggregate-1 aggregate method").selectOption("direct");
   const ctGroup = page.getByLabel("Independent check aggregate", { exact: true }).locator(".aggregate-channel-group").first();
   await expect(ctGroup).not.toHaveAttribute("open");
@@ -875,16 +1008,21 @@ test("nested child formulas block cycles and overlap but allow independent repor
   await page.getByLabel("Independent check: CT1", { exact: true }).check();
   await expect(ctGroup).toHaveAttribute("open", "");
   await expect(page.getByLabel("Independent check aggregate", { exact: true })).toContainText("overlap");
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).scrollIntoViewIfNeeded();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("totals-mobile.png"), fullPage: true });
+  await showTotals(page);
   await page.locator("#advanced-totals-heading").scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath("totals-mobile-advanced.png") });
   if (process.env.CSEMH_QA_DIR) await page.screenshot({ path: `${process.env.CSEMH_QA_DIR}/totals-mobile-advanced.png` });
+  await showTotals(page);
   await page.getByLabel("Whole building Feeds into").scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath("totals-mobile-sources.png") });
   if (process.env.CSEMH_QA_DIR) await page.screenshot({ path: `${process.env.CSEMH_QA_DIR}/totals-mobile-sources.png` });
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
 });
@@ -892,12 +1030,17 @@ test("nested child formulas block cycles and overlap but allow independent repor
 test("legacy parent decision saves without firmware when YAML is unchanged", async ({ page }) => {
   const fixture = await totalsFixture(page, "legacy-parent");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   const links = page.locator(".totals-migration fieldset");
   await expect(links).toHaveCount(2);
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building aggregate", { exact: true })).toContainText("CT3");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building: East", { exact: true })).toHaveCount(0);
   await links.first().getByRole("button", { name: "Keep totals independent" }).click();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   expect((await fixture.state()).stored.configuration.totals_migration.legacy_parent_links).toHaveLength(2);
   await page.getByRole("button", { name: "Confirm unchanged configuration" }).click();
@@ -909,25 +1052,31 @@ test("legacy parent decision saves without firmware when YAML is unchanged", asy
 test("adopted board totals remain editable beside a custom overall with hidden kWh", async ({ page }) => {
   const fixture = await totalsFixture(page, "custom-overall");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Overall meter total Watts", exact: true })).toHaveCount(0);
   await expect(page.getByText("Overall meter total uses a custom formula.", { exact: false })).toBeVisible();
   for (const output of ["Watts", "Amps", "kWh"]) {
+  await showTotals(page);
     const control = page.getByRole("switch", { name: `Main Board total ${output}`, exact: true });
     await expect(control).toBeEnabled();
     await expect(control).not.toBeChecked();
     await control.check();
   }
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
   const existingEnergy = page.getByRole("checkbox", { name: "House Total kWh", exact: true });
   await expect(existingEnergy).toBeChecked();
   await expect(existingEnergy).toBeEnabled();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await page.getByRole("button", { name: "Save and validate configuration" }).click();
   await page.getByRole("button", { name: "Build firmware" }).click();
   await page.getByRole("button", { name: "Install on meter", exact: true }).click();
   await expect.poll(async () => (await fixture.state()).stored.configuration.default_totals.boards[0].outputs).toEqual({ watts: true, amps: true, kwh: true });
   await openInventory(page, fixture.url);
+  await showTotals(page);
   for (const output of ["Watts", "Amps", "kWh"]) {
+  await showTotals(page);
     const control = page.getByRole("switch", { name: `Main Board total ${output}`, exact: true });
     await expect(control).toBeChecked();
     const dismissed = page.waitForEvent("dialog");
@@ -947,10 +1096,13 @@ test("adopted board totals remain editable beside a custom overall with hidden k
 test("non-helper opening performs no write and explicit adoption is a metadata-only transaction", async ({ page }) => {
   const fixture = await totalsFixture(page, "non-helper");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Overall meter total Watts", exact: true })).toBeDisabled();
   expect((await fixture.state()).builder_calls).not.toContain("write");
   await page.getByRole("button", { name: "Adopt managed totals", exact: true }).click();
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Overall meter total Watts", exact: true })).toBeEnabled();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   expect((await fixture.state()).stored.configuration.totals_managed).toBe(false);
   await page.getByRole("button", { name: "Confirm unchanged configuration" }).click();
@@ -961,9 +1113,12 @@ test("non-helper opening performs no write and explicit adoption is a metadata-o
 test("adoption review uses one authoritative source diff before any write", async ({ page }) => {
   const fixture = await totalsFixture(page, "non-helper");
   await openInventory(page, fixture.url);
+  await showTotals(page);
   await page.getByRole("button", { name: "Adopt managed totals", exact: true }).click();
   page.once("dialog", (dialog) => dialog.accept());
+  await showTotals(page);
   await page.getByRole("switch", { name: "Overall meter total Watts", exact: true }).uncheck();
+  await showCircuitEditor(page);
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await page.getByRole("region", { name: "Review changes" }).getByText("Configuration differences", { exact: true }).click();
   const diff = page.getByLabel("Configuration file diff", { exact: true });
@@ -987,11 +1142,15 @@ test("stale semantics and runtime-only fixtures never write merely by opening", 
 test("disabled automatic and native-parent fixture inventories render saved intent", async ({ page }) => {
   const off = await totalsFixture(page, "automatic-off");
   await openInventory(page, off.url);
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).not.toBeChecked();
   const parent = await totalsFixture(page, "native-parent");
   await openInventory(page, parent.url);
+  await showTotals(page);
   if (!(await page.locator("details.advanced-totals").evaluate((element) => (element as HTMLDetailsElement).open))) await page.locator("#advanced-totals-heading").press("Enter");
+  await showTotals(page);
   await expect(page.getByLabel("Whole building: Main Board total", { exact: true })).toBeChecked();
+  await showTotals(page);
   await expect(page.getByLabel("Whole building: Add-on 1 total", { exact: true })).toBeChecked();
 });
 
@@ -1160,6 +1319,7 @@ test("missing calibration controls can be prepared before starting a session", a
   await page.getByRole("button", { name: "Build firmware" }).click();
   await expect(page.getByRole("button", { name: "Install on meter" })).toBeEnabled();
   await page.getByRole("button", { name: "Install on meter" }).click();
+  await showCircuitEditor(page);
   await expect(page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true })).toBeEnabled();
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Choose calibration", exact: true })).toBeVisible();
@@ -1250,15 +1410,21 @@ test("six-channel inventory routes canonical edits through Meter Settings and fu
     return Math.abs(input.y + input.height / 2 - row.y - row.height / 2);
   }));
   expect(alignment.every((difference) => difference < 1)).toBe(true);
+  await editCircuit(page, 4);
   await expect(page.getByLabel("CT4 model")).toHaveValue("custom");
+  await editCircuit(page, 4);
   await expect(page.getByLabel("CT4 custom gain")).toBeVisible();
   await expect(page.getByLabel("CT4 custom label")).toHaveCount(0);
   await expect(page.locator(".row-toggle")).toHaveCount(0);
   await page.locator("details.technical-details").nth(3).locator("summary").click();
+  await editCircuit(page, 4);
   await expect(page.getByLabel("CT4 custom gain")).toHaveValue("27518");
+  await editCircuit(page, 1);
   const firstDetails = page.locator("details.technical-details").first();
   await firstDetails.locator("summary").click();
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 manual multiplier").check();
+  await editCircuit(page, 1);
   const desktopMultiplierLayout = await page.getByLabel("CT1 manual multiplier").evaluate((input) => {
     const row = input.closest(".ct-reporting-multiplier")!;
     const dt = row.querySelector("dt")!.getBoundingClientRect();
@@ -1269,6 +1435,7 @@ test("six-channel inventory routes canonical edits through Meter Settings and fu
   expect(Math.abs(desktopMultiplierLayout.dtTop - desktopMultiplierLayout.ddTop)).toBeLessThan(2);
   expect(Math.abs(desktopMultiplierLayout.ddTop - desktopMultiplierLayout.overrideTop)).toBeLessThan(2);
   await page.setViewportSize({ width: 390, height: 844 });
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 manual multiplier").check();
   const multiplierLayout = await page.getByLabel("CT1 multiplier").evaluate((select) => {
     const row = select.closest(".ct-reporting-multiplier")!;
@@ -1281,15 +1448,21 @@ test("six-channel inventory routes canonical edits through Meter Settings and fu
   await page.getByLabel("Home Assistant names only").check();
   await expect(page.getByLabel("CT1 model")).toHaveCount(0);
   await expect(page.getByLabel("CT1 multiplier")).toHaveCount(0);
+  await showCircuitEditor(page);
   await page.getByLabel("CT1 name").fill("Kitchen mains");
-  await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/ }).click();
-  await expect(page.getByText("Home Assistant labels saved.")).toBeVisible();
+  await page.getByRole("button", { name: "Review Home Assistant names", exact: true }).click();
+  await expect(page.locator(".label-review")).toContainText("Kitchen mains");
+  expect(operations(frames)).not.toContain("set_ha_labels");
+  await page.locator('[data-action="apply-labels"]').click();
+  await expect(page.locator(".label-review")).toContainText("2 of 2 names saved.");
   expect(operations(frames).filter((value) => value === "set_ha_labels")).toHaveLength(1);
+  expect(frames.find(frame => frame.type.endsWith("/set_ha_labels"))).toMatchObject({preview_id: "c".repeat(32), changes: [{channel: 1, name: "Kitchen mains"}]});
   expect(operations(frames)).not.toContain("preview_ct_config");
 
-  await page.getByRole("button", { name: "Back" }).click();
+  await page.getByRole("button", { name: "Return to circuits", exact: true }).click();
   await expect(page.locator("#step-heading")).toHaveText("Circuits & CTs");
   await page.getByLabel("Meter configuration").check();
+  await showCircuitEditor(page);
   await page.getByLabel("CT2 name").fill("Kitchen mains");
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/ }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
@@ -1381,6 +1554,7 @@ test("package choices appear only after the first meter configuration load", asy
 test("an unchanged configuration continues without building or uploading firmware", async ({ page }) => {
   const frames = await mockHomeAssistant(page, { unchangedConfig: true });
   await openInventory(page);
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 role").selectOption("grid");
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/ }).click();
   await expect(page.getByRole("heading", { name: "Install meter configuration" })).toBeVisible();
@@ -1522,10 +1696,15 @@ test("split-phase Wi-Fi configuration previews, installs, and calibrates a bidir
   await page.locator('[data-feature="status_fields"][data-board="0"]').check();
   await page.getByLabel("Reporting interval").selectOption("10");
   await page.locator('[data-action="continue-meter-settings"]').click();
+  await editCircuit(page, 1);
   await expect(page.getByLabel("CT1 role")).toHaveValue("branch");
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 role").selectOption("grid");
+  await editCircuit(page, 2);
   await page.getByLabel("CT2 role").selectOption("grid");
+  await editCircuit(page, 3);
   await expect(page.getByLabel("CT3 role")).toHaveValue("branch");
+  await showTotals(page);
   await expect(page.getByRole("switch", { name: "Create Mains total", exact: true })).toBeChecked();
   await expect(page.getByRole("group", { name: "Mains", exact: true })).toContainText("CT1 + CT2");
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/ }).click();
@@ -1584,8 +1763,9 @@ test("one-add-on 230 V configuration preserves scaled PQ circuit semantics witho
   await openInventory(page);
   await page.getByRole("tab", { name: "Add-on 1" }).click();
   await expect(page.getByLabel("CT7 multiplier")).toHaveValue("4");
-  await expect(page.locator(".ct-step")).toContainText("Divided gain1375");
+  await expect(page.locator(".ct-step")).toContainText(/Divided gain\s*1375/);
   await expect(page.locator(".ct-step")).not.toContainText(/harmonic|peak/i);
+  await showCircuitEditor(page);
   await page.getByLabel("CT7 name").fill("Scaled CT7");
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/ }).click();
   const preview = frames.find((frame) => frame.type.endsWith("/preview_meter_configuration"))!;
@@ -1656,16 +1836,25 @@ test("automatic role pairs remain distinct without preset aggregate controls", a
   const frames = await mockHomeAssistant(page);
   await openInventory(page);
   await expect(page.getByLabel("Preset channels")).toHaveCount(0);
+  await editCircuit(page, 1);
   await page.getByLabel("CT1 role").selectOption("two_pole");
+  await editCircuit(page, 2);
   await page.getByLabel("CT2 role").selectOption("two_pole");
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 role").selectOption("subpanel");
+  await editCircuit(page, 4);
   await page.getByLabel("CT4 role").selectOption("subpanel");
+  await editCircuit(page, 5);
   await page.getByLabel("CT5 role").selectOption("grid");
+  await editCircuit(page, 6);
   await page.getByLabel("CT6 role").selectOption("grid");
+  await showTotals(page);
   for (const [name, formula] of [["Mains", "CT5 + CT6"], ["Subpanel", "CT3 + CT4"], ["Two-pole circuit", "CT1 + CT2"]]) {
     await expect(page.getByRole("group", { name: name!, exact: true })).toContainText(formula!);
+  await showTotals(page);
     await expect(page.getByRole("switch", { name: `Create ${name} total`, exact: true })).toBeChecked({ checked: name !== "Two-pole circuit" });
   }
+  await showTotals(page);
   await page.getByRole("switch", { name: "Create Two-pole circuit total", exact: true }).check();
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/ }).click();
   const preview = frames.find((frame) => frame.type.endsWith("/preview_meter_configuration"))!;
@@ -1946,13 +2135,21 @@ test("24-channel source review preserves untouched CTs while editing two circuit
   await page.locator('[data-section="advanced-voltage-options"] summary').click();
   await page.getByLabel("Multi-reference preparation acknowledgement").check();
   await page.locator('[data-action="continue-meter-settings"]').click();
+  await editCircuit(page, 4);
   await page.getByLabel("CT4 keep existing gain", { exact: true }).uncheck();
+  await editCircuit(page, 4);
   await expect(page.getByLabel("CT4 model", { exact: true })).toHaveValue("custom");
+  await editCircuit(page, 4);
   await expect(page.getByLabel("CT4 custom gain", { exact: true })).toHaveValue("27518");
+  await editCircuit(page, 4);
   await page.getByLabel("CT4 model", { exact: true }).selectOption("cs-ct-200a");
+  await editCircuit(page, 4);
   await page.getByLabel("CT4 role", { exact: true }).selectOption("grid");
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 model", { exact: true }).selectOption("sct-016");
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 burden output acknowledgement", { exact: true }).check();
+  await editCircuit(page, 3);
   await page.getByLabel("CT3 role", { exact: true }).selectOption("grid");
   await page.getByLabel("I reviewed used/unused channels and circuit roles").check();
   await page.getByRole("button", { name: /^(Continue|Continue to calibration|Review configuration changes|Save Home Assistant names)$/, exact: true }).click();
@@ -2144,10 +2341,11 @@ for (const addons of [0, 6]) test(`workflow visual evidence ${addons ? 42 : 6} C
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: testInfo.outputPath(`circuits-${addons ? 42 : 6}-${viewport.width}.png`), fullPage: false });
     if (addons) {
-      await page.getByRole('tab', { name: 'Add-on 6', exact: true }).click();
+      await page.getByRole('tab', { name: /^Add-on 6(?: · CT37–42)?/ }).click();
       await expect(page.getByLabel('CT42 name', { exact: true })).toBeVisible();
     }
-    await page.locator('[data-ct-row]').first().scrollIntoViewIfNeeded();
+    const visibleRows = page.locator('.compact-editor .circuit-summary');
+    await (await visibleRows.count() ? visibleRows.first() : page.locator('[data-ct-row]').first()).scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath(`circuits-${addons ? 42 : 6}-${viewport.width}-rows.png`), fullPage: false });
   }
   expect(page.url()).toContain('/test/harness.html');
