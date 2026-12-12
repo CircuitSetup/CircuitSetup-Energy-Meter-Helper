@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from http.cookies import SimpleCookie
 from statistics import pstdev
@@ -16,6 +17,7 @@ from time import monotonic
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from aioesphomeapi import APIConnectionError
 from aioesphomeapi.model import build_device_unique_id
 from aiohasupervisor import SupervisorNotFoundError, SupervisorResponseError
 from aiohasupervisor.models import AddonState as SupervisorAddonState
@@ -32,7 +34,7 @@ from homeassistant.components.hassio.const import (
     X_INGRESS_PATH,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.hassio import is_hassio
 
@@ -719,6 +721,8 @@ class EntryWorkflow:
         self._builder = device_builder
         self._ttl = handle_ttl
         self._clock = clock
+        self._label_previews: dict[str, dict[str, Any]] = {}
+        self._reading_tasks: set[asyncio.Task[None]] = set()
         self._plans: dict[str, _PlanHandle] = {}
         self._inspections: dict[str, _InspectionHandle] = {}
         self._sessions: dict[str, _SessionHandle] = {}
@@ -1365,10 +1369,152 @@ class EntryWorkflow:
         plan.scrub()
         return status
 
+    async def async_get_meter_readings(self, device_id: str, *, connect: bool = True) -> dict[str, Any]:
+        """Read the existing native cache; never write calibration controls."""
+        from .meter_readings import readings_snapshot
+
+        device = self._device(device_id)
+        api = self._require_api()
+        if getattr(api, "esphome_entry_id", device_id) != device_id:
+            raise WorkflowHandleError("native API device identity changed")
+        if connect and not api.connected:
+            try:
+                async with asyncio.timeout(5):
+                    await api.async_connect()
+            except (TimeoutError, ConnectionError, APIConnectionError, HomeAssistantError):
+                pass
+        plan = next((item for item in self._plans.values() if item.device_id == device_id), None)
+        handle = next((item for item in self._sessions.values() if item.device_id == device_id), None)
+        channels: tuple[Any, ...] = ()
+        binding = None
+        if plan is not None:
+            channels = plan.inventory.ct_inventory.channels
+        if handle is not None and handle.binding.connection_generation == api.connection_generation:
+            binding = handle.binding
+        if binding is None and api.connected:
+            try:
+                catalog = EntityCatalog(api.entities, api.connection_generation)
+                if plan is not None:
+                    document = ESPHomeConfigDocument.parse(plan.snapshot.content)
+                    binding = bind_meter(catalog, plan.topology,
+                        {key: scalar.value for key, scalar in document.substitutions.items()})
+                else:
+                    binding = bind_native_meter(catalog, topology_from_native(device.project_name))
+            except ValueError:
+                pass
+        return readings_snapshot(device_id, api, channels, binding, now=monotonic())
+
+    def subscribe_meter_readings(self, device_id: str, callback: Callable[[Any], None]) -> Callable[[], None]:
+        """Poll a bounded cache snapshot; disconnecting the browser cancels its task."""
+        self._device(device_id)
+        async def poll() -> None:
+            while not self._closed and not self._closing:
+                await asyncio.sleep(1)
+                if self._closed or self._closing:
+                    return
+                callback(await self.async_get_meter_readings(device_id, connect=False))
+        task = asyncio.create_task(poll())
+        self._reading_tasks.add(task)
+        task.add_done_callback(self._reading_tasks.discard)
+        def unsubscribe() -> None:
+            task.cancel()
+            self._reading_tasks.discard(task)
+        return unsubscribe
+
+    async def async_get_meter_overview(self, device_id: str) -> dict[str, Any]:
+        """Read known device facts without connecting or requiring editable YAML."""
+        device = self._device(device_id)
+        entry = self._entry(device_id)
+        runtime = getattr(entry, "runtime_data", None)
+        info = getattr(runtime, "device_info", None)
+        api = self._api
+        registry = er.async_get(self._hass)
+        labels = []
+        self._prune_plans()
+        for plan in self._plans.values():
+            if plan.device_id != device_id:
+                continue
+            for ct in plan.inventory.ct_inventory.channels:
+                matches = [item for item in registry.entities.values()
+                    if getattr(item, "config_entry_id", None) == device_id
+                    and getattr(item, "platform", None) == "esphome"
+                    and getattr(item, "original_name", None) == f"{ct.name} Amps"]
+                label = matches[0].name if len(matches) == 1 else None
+                if isinstance(label, str) and label.endswith(" Amps"):
+                    label = label[:-5]
+                labels.append({"channel": ct.channel, "name": label})
+            break
+        data = await self._store.async_load()
+        saved = data.get("meters", {}).get(self._mac(device_id), {})
+        timestamp = saved.get("last_verified_calibration_at") if isinstance(saved, dict) and saved.get("verified_calibration") else None
+        try:
+            parsed = datetime.fromisoformat(timestamp) if isinstance(timestamp, str) else None
+            timestamp = parsed.astimezone(UTC).isoformat() if parsed is not None and parsed.tzinfo is not None else None
+        except ValueError:
+            timestamp = None
+        return {"device_id": device_id,
+            "connected": bool(getattr(runtime, "available", getattr(api, "connected", False))),
+            "connection_generation": getattr(api, "connection_generation", 0),
+            "firmware_version": getattr(info, "esphome_version", None) or getattr(device, "project_version", None),
+            "configuration_filename": device.configuration,
+            "last_verified_calibration_at": timestamp,
+            "ha_labels": labels}
+
+    async def async_preview_ha_labels(
+        self, device_id: str, plan_id: str, source_sha256: str,
+        changes: tuple[Mapping[str, Any], ...], *, replace_custom_names: bool = False,
+    ) -> dict[str, Any]:
+        from .ha_labels import label_preview
+
+        plan = self._plan(plan_id, device_id, source_sha256)
+        snapshot = await self._async_snapshot(self._device(device_id))
+        if snapshot.sha256 != source_sha256 or sha256(snapshot.content.encode()).hexdigest() != source_sha256:
+            raise WorkflowHandleError("configuration source changed")
+        api = self._require_api()
+        if getattr(api, "esphome_entry_id", device_id) != device_id:
+            raise WorkflowHandleError("native API device identity changed")
+        await api.async_connect()
+        result = label_preview(api.entities, api.connection_generation,
+            plan.inventory.ct_inventory.channels, er.async_get(self._hass),
+            device_id, plan.mac, changes, replace_custom_names,
+            ESPHomeConfigDocument.parse(plan.snapshot.content) if plan.snapshot.configuration_authoritative else None)
+        preview_id = uuid4().hex
+        result["preview_id"] = preview_id
+        self._label_previews.clear()
+        self._label_previews[preview_id] = {"device_id": device_id, "plan_id": plan_id,
+            "source_sha256": source_sha256, "changes": changes,
+            "replace_custom_names": replace_custom_names, "result": result}
+        return result
+
     async def async_set_ha_labels(
-        self, device_id: str, plan_id: str, source_sha256: str, changes: tuple[Mapping[str, Any], ...]
+        self, device_id: str, plan_id: str, source_sha256: str, changes: tuple[Mapping[str, Any], ...],
+        *, preview_id: str | None = None, replace_custom_names: bool = False,
     ) -> dict[str, Any]:
         """Persist display names only; this path never opens a transaction."""
+        if replace_custom_names and preview_id is None:
+            raise WorkflowHandleError("grouped label changes require a preview")
+        if preview_id is not None:
+            expected = self._label_previews.get(preview_id)
+            if expected is None or any(expected[key] != value for key, value in (
+                ("device_id", device_id), ("plan_id", plan_id), ("source_sha256", source_sha256),
+                ("changes", changes), ("replace_custom_names", replace_custom_names))):
+                raise WorkflowHandleError("label preview is stale")
+            current = await self.async_preview_ha_labels(device_id, plan_id, source_sha256,
+                changes, replace_custom_names=replace_custom_names)
+            if current["changes"] != expected["result"]["changes"] or current["skipped"] != expected["result"]["skipped"]:
+                raise WorkflowHandleError("label preview is stale")
+            registry = er.async_get(self._hass)
+            grouped_results = []
+            for target in current["changes"]:
+                try:
+                    registry.async_update_entity(target["entity_id"], name=target["new_name"])
+                except (ValueError, KeyError, OSError, HomeAssistantError):
+                    grouped_results.append({**target, "state": "failed", "reason": "registry_update_failed"})
+                else:
+                    grouped_results.append({**target, "state": "updated", "reason": None})
+            self._label_previews.clear()
+            return {"mode": "home_assistant_labels", "results": grouped_results,
+                "partial_failure": any(item["state"] == "failed" for item in grouped_results)}
         plan = self._plan(plan_id, device_id, source_sha256)
         api = self._require_api()
         await api.async_connect()
@@ -1379,7 +1525,7 @@ class EntryWorkflow:
         for change in changes:
             channel, name = change.get("channel"), change.get("name")
             label = name.strip() if isinstance(name, str) else ""
-            if not isinstance(channel, int) or not label or len(label) > 64 or "\n" in label or "\r" in label or channel in requested:
+            if type(channel) is not int or not label or len(label) > 64 or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in label) or channel in requested:
                 raise WorkflowHandleError("label changes are malformed")
             requested[channel] = label
         channels = {item.channel: item for item in binding.channels}
@@ -3293,6 +3439,13 @@ class EntryWorkflow:
                 if isinstance(result, BaseException)
                 and not isinstance(result, asyncio.CancelledError)
             )
+        self._label_previews.clear()
+        reading_tasks = tuple(self._reading_tasks)
+        for reading_task in reading_tasks:
+            reading_task.cancel()
+        if reading_tasks:
+            await asyncio.gather(*reading_tasks, return_exceptions=True)
+        self._reading_tasks.clear()
         self._plans.clear()
         inspections = tuple(self._inspections.values())
         self._inspections.clear()

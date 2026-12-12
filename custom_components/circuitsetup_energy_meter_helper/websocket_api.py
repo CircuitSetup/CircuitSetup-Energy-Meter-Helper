@@ -79,6 +79,7 @@ READ_COMMANDS = (
     f"{_PREFIX}setup_status",
     f"{_PREFIX}list_meters",
     f"{_PREFIX}list_existing_meters",
+    f"{_PREFIX}get_meter_overview",
     f"{_PREFIX}get_topology",
     f"{_PREFIX}get_ct_inventory",
     f"{_PREFIX}get_meter_configuration",
@@ -98,6 +99,7 @@ MUTATION_COMMANDS = (
     f"{_PREFIX}preview_ct_config",
     f"{_PREFIX}preview_meter_configuration",
     f"{_PREFIX}prepare_calibration",
+    f"{_PREFIX}preview_ha_labels",
     f"{_PREFIX}set_ha_labels",
     f"{_PREFIX}apply_ct_config",
     f"{_PREFIX}compile_ct_config",
@@ -129,6 +131,7 @@ MUTATION_COMMANDS = (
 SUBSCRIPTION_COMMANDS = (
     f"{_PREFIX}subscribe_setup",
     f"{_PREFIX}subscribe_config_transaction",
+    f"{_PREFIX}subscribe_meter_readings",
     f"{_PREFIX}subscribe_session",
 )
 ALL_COMMANDS = (*READ_COMMANDS, *MUTATION_COMMANDS, *SUBSCRIPTION_COMMANDS)
@@ -261,6 +264,15 @@ class TransactionOwner(Protocol):
 class WorkflowOwner(Protocol):
     """Higher-level owner of live topology, CT, and calibration handles."""
 
+    async def async_get_meter_overview(self, device_id: str) -> Any: ...
+
+    async def async_get_meter_readings(self, device_id: str) -> Any: ...
+
+    def subscribe_meter_readings(self, device_id: str, callback: Callable[[Any], None]) -> Unsubscribe: ...
+
+    async def async_preview_ha_labels(self, device_id: str, plan_id: str, source_sha256: str,
+        changes: tuple[Mapping[str, Any], ...], *, replace_custom_names: bool = False) -> Any: ...
+
     async def async_get_topology(self, device_id: str) -> Any: ...
 
     async def async_get_ct_inventory(self, device_id: str) -> Any: ...
@@ -304,7 +316,8 @@ class WorkflowOwner(Protocol):
     async def async_prepare_calibration(self, device_id: str) -> Any: ...
 
     async def async_set_ha_labels(
-        self, device_id: str, plan_id: str, source_sha256: str, changes: tuple[Mapping[str, Any], ...]
+        self, device_id: str, plan_id: str, source_sha256: str, changes: tuple[Mapping[str, Any], ...],
+        *, preview_id: str | None = None, replace_custom_names: bool = False,
     ) -> Any: ...
 
     async def async_start_session(
@@ -477,6 +490,8 @@ class EntryWebsocketController:
                 self.esphome_entry_id, msg.get("after_entry_id")
             )
         workflow = self.workflow
+        if operation == "get_meter_overview" and workflow is not None:
+            return await workflow.async_get_meter_overview(msg["device_id"])
         if operation == "get_topology" and workflow is not None:
             return await workflow.async_get_topology(msg["device_id"])
         if operation == "get_topology":
@@ -583,7 +598,14 @@ class EntryWebsocketController:
                     "calibration_preparation_unavailable",
                     "Official calibration controls cannot be safely prepared",
                 ) from error
+        if operation == "preview_ha_labels" and workflow is not None:
+            return await workflow.async_preview_ha_labels(msg["device_id"], msg["plan_id"],
+                msg["source_sha256"], tuple(msg["changes"]), replace_custom_names=msg.get("replace_custom_names", False))
         if operation == "set_ha_labels" and workflow is not None:
+            if "preview_id" in msg:
+                return await workflow.async_set_ha_labels(msg["device_id"], msg["plan_id"],
+                    msg["source_sha256"], tuple(msg["changes"]), preview_id=msg["preview_id"],
+                    replace_custom_names=msg.get("replace_custom_names", False))
             return await workflow.async_set_ha_labels(
                 msg["device_id"], msg["plan_id"], msg["source_sha256"], tuple(msg["changes"])
             )
@@ -754,6 +776,8 @@ class EntryWebsocketController:
             if status is not None:
                 return status(msg["transaction_id"])
         workflow = self.workflow
+        if operation == "subscribe_meter_readings" and workflow is not None:
+            return await workflow.async_get_meter_readings(msg["device_id"])
         if operation == "subscribe_session" and workflow is not None:
             return await workflow.async_get_session(msg["session_id"])
         raise CapabilityUnavailable
@@ -780,6 +804,8 @@ class EntryWebsocketController:
             if subscribe is None:
                 raise CapabilityUnavailable
             unsubscribe = subscribe(msg["transaction_id"], callback)
+        elif operation == "subscribe_meter_readings" and self.workflow is not None:
+            unsubscribe = self.workflow.subscribe_meter_readings(msg["device_id"], callback)
         elif operation == "subscribe_session" and self.workflow is not None:
             unsubscribe = self.workflow.subscribe_session(msg["session_id"], callback)
         else:
@@ -925,6 +951,7 @@ class _Router:
             )
             payload = sanitize_payload(
                 result,
+                allow_label_targets=operation in {"preview_ha_labels", "set_ha_labels"},
                 allow_transaction_change_keys=msg["type"] in _TRANSACTION_STATUS_COMMANDS,
                 allow_nested_transaction=operation in {"get_active_work", "preview_offset_preparation", "preview_offset_finalization"},
             )
@@ -1199,6 +1226,8 @@ def _schema(command: str) -> Any:
         }
         return vol.All(vol.Schema(schema), _validate_installer_firmware_schema)
     elif operation in {
+        "get_meter_overview",
+        "subscribe_meter_readings",
         "get_topology",
         "get_ct_inventory",
         "get_meter_configuration",
@@ -1259,11 +1288,13 @@ def _schema(command: str) -> Any:
             vol.Schema(schema, extra=vol.PREVENT_EXTRA),
             _validate_meter_configuration_payload,
         )
-    elif operation == "set_ha_labels":
+    elif operation in {"set_ha_labels", "preview_ha_labels"}:
         schema |= {
             vol.Required("device_id"): _ID,
             vol.Required("plan_id"): _ID,
             vol.Required("source_sha256"): _SHA256,
+            vol.Optional("preview_id"): _SERVER_ID,
+            vol.Optional("replace_custom_names", default=False): bool,
             vol.Required("changes"): vol.All([
                 {vol.Required("channel"): vol.All(int, vol.Range(min=1, max=42)),
                  vol.Required("name"): vol.All(str, vol.Length(min=1, max=64))}
@@ -1728,6 +1759,7 @@ def _parse_totals_change_intent(message: Mapping[str, Any]) -> TotalsChangeInten
 def sanitize_payload(
     value: Any,
     *,
+    allow_label_targets: bool = False,
     allow_transaction_change_keys: bool = False,
     allow_nested_transaction: bool = False,
     _depth: int = 0,
@@ -1828,18 +1860,19 @@ def sanitize_payload(
             else:
                 result[key] = sanitize_payload(
                     item,
+                    allow_label_targets=allow_label_targets,
                     allow_transaction_change_keys=allow_nested_transaction and _depth == 0 and key == "transaction",
                     _depth=_depth + 1,
                     _field=key,
                 )
-        _check_payload_size(result)
+        _check_payload_size(result, max_bytes=256 * 1024 if allow_label_targets else _MAX_PAYLOAD_BYTES)
         return result
     if isinstance(value, tuple | list | set | frozenset):
         list_result = [
             sanitize_payload(item, _depth=_depth + 1, _field=_field)
-            for item in list(value)[:_MAX_ITEMS]
+            for item in list(value)[:(42 * 10 if allow_label_targets and _depth == 1 and _field in {"changes", "skipped", "results"} else _MAX_ITEMS)]
         ]
-        _check_payload_size(list_result)
+        _check_payload_size(list_result, max_bytes=256 * 1024 if allow_label_targets else _MAX_PAYLOAD_BYTES)
         return list_result
     return "<redacted>"
 
@@ -1880,14 +1913,14 @@ def _dataclass_mapping(value: Any) -> dict[str, Any]:
     return mapping
 
 
-def _check_payload_size(value: Any) -> None:
+def _check_payload_size(value: Any, *, max_bytes: int = _MAX_PAYLOAD_BYTES) -> None:
     if (
         len(
             json.dumps(
                 value, separators=(",", ":"), sort_keys=True, default=str
             ).encode()
         )
-        > _MAX_PAYLOAD_BYTES
+        > max_bytes
     ):
         raise ValueError("payload is too large")
 

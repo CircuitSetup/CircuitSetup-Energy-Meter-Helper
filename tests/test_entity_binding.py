@@ -916,3 +916,67 @@ def test_ha_labels_refuse_foreign_ownership_and_collisions_atomically(
         run(workflow.async_set_ha_labels("meter", plan.plan_id, plan.snapshot.sha256,
             ({"channel": 1, "name": "Already used"},)))
     assert next(entry for entry in registry.entities.values() if entry.unique_id.endswith("/sensor/CT1 Amps")).name is None
+
+
+def test_grouped_label_preview_revalidates_registry_and_preserves_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    workflow, registry, calls = _label_workflow(monkeypatch)
+    plan = next(iter(workflow._plans.values()))
+    changes = ({"channel": 1, "name": "Kitchen"},)
+    preview = run(workflow.async_preview_ha_labels("meter",plan.plan_id,plan.snapshot.sha256,changes))
+    assert preview["changes"][0]["new_name"] == "Kitchen Amps"
+    registry.entities[preview["changes"][0]["entity_id"]].name = "Changed elsewhere"
+    with pytest.raises(WorkflowHandleError, match="stale"):
+        run(workflow.async_set_ha_labels("meter",plan.plan_id,plan.snapshot.sha256,changes,preview_id=preview["preview_id"]))
+    assert calls["restart"] == 0
+
+
+def test_grouped_label_apply_requires_matching_preview_and_returns_partial_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    workflow, registry, calls = _label_workflow(monkeypatch)
+    plan = next(iter(workflow._plans.values()))
+    changes = ({"channel": 1, "name": "Kitchen"},{"channel":2,"name":"Garage"})
+    preview = run(workflow.async_preview_ha_labels("meter",plan.plan_id,plan.snapshot.sha256,changes))
+    original = registry.async_update_entity
+    def update(entity_id: str, *, name: str) -> None:
+        if name.startswith("Garage"):
+            raise ValueError("registry refused")
+        original(entity_id,name=name)
+    monkeypatch.setattr(registry,"async_update_entity",update)
+    result = run(workflow.async_set_ha_labels("meter",plan.plan_id,plan.snapshot.sha256,changes,preview_id=preview["preview_id"]))
+    assert result["partial_failure"]
+    assert [item["state"] for item in result["results"]] == ["updated","failed"]
+    assert calls["restart"] == calls["update"] == calls["compile"] == 0
+
+
+def test_overview_needs_no_builder_or_native_connection_and_reads_actual_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    workflow, registry, calls = _label_workflow(monkeypatch)
+    for entry in registry.entities.values():
+        native = next(item for item in workflow._api.entities if build_device_unique_id("aabbccddeeff",item) == entry.unique_id)
+        entry.original_name = native.name
+    first = next(iter(registry.entities.values()))
+    first.name = "Kitchen Amps"
+    async def load() -> dict[str, Any]:
+        return {"meters":{}}
+    monkeypatch.setattr(workflow._store,"async_load",load)
+    baseline = calls.copy()
+    result = run(workflow.async_get_meter_overview("meter"))
+    assert result["ha_labels"][0] == {"channel":1,"name":"Kitchen"}
+    assert result["last_verified_calibration_at"] is None
+    assert calls == baseline
+
+
+def test_readings_subscription_unsubscribe_cancels_owned_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    workflow, _registry, _calls = _label_workflow(monkeypatch)
+    async def scenario_owned() -> None:
+        async def snapshot(_device_id: str, *, connect: bool = True) -> dict[str, Any]:
+            return {"connected":False}
+        monkeypatch.setattr(workflow,"async_get_meter_readings",snapshot)
+        snapshots = []
+        unsubscribe = workflow.subscribe_meter_readings("meter",snapshots.append)
+        task = next(iter(workflow._reading_tasks))
+        await asyncio.sleep(1.05)
+        assert snapshots == [{"connected":False}]
+        unsubscribe()
+        await asyncio.sleep(0)
+        assert task.cancelled() and not workflow._reading_tasks
+    asyncio.run(scenario_owned())

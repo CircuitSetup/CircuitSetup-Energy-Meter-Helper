@@ -7,6 +7,7 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from typing import Any, cast
@@ -1828,6 +1829,7 @@ class HelperStore:
             data = await self.async_load()
             meter = data.setdefault("meters", {}).setdefault(record.mac, {})
             meter["interrupted_session"] = None
+            meter["last_verified_calibration_at"] = datetime.now(UTC).isoformat()
             meter["verified_calibration"] = _serialize_verified_calibration(record)
             await self._store.async_save_verified(data)
 

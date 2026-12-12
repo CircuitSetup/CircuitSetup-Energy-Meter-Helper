@@ -601,6 +601,8 @@ def _message(command: str, msg_id: int = 1) -> dict[str, Any]:
     if suffix == "set_installer_intent":
         base |= {"addon_count": 1, "connection_type": "wifi"}
     elif suffix in {
+        "get_meter_overview",
+        "subscribe_meter_readings",
         "get_topology",
         "get_ct_inventory",
         "get_meter_configuration",
@@ -652,7 +654,7 @@ def _message(command: str, msg_id: int = 1) -> dict[str, Any]:
                 "automatic_totals": [],
             },
         }
-    elif suffix == "set_ha_labels":
+    elif suffix in {"set_ha_labels", "preview_ha_labels"}:
         base |= {
             "device_id": "meter",
             "plan_id": "plan",
@@ -5671,3 +5673,12 @@ def test_router_scopes_change_keys_to_transaction_results_and_events() -> None:
         )
 
     asyncio.run(run())
+
+
+def test_grouped_label_bounds_are_scoped_to_explicit_label_responses() -> None:
+    targets = [{"channel":index % 42 + 1,"entity_id":f"sensor.test_{index}","metric":"amps",
+        "old_name":"Previous " + "a" * 64,"new_name":"Updated " + "b" * 64,"custom_name":False} for index in range(336)]
+    result = sanitize_payload({"changes":targets}, allow_label_targets=True)
+    assert len(result["changes"]) == 336
+    assert len(sanitize_payload({"changes":targets})["changes"]) == 100
+    assert len(sanitize_payload({"unrelated":targets},allow_label_targets=True)["unrelated"]) == 100
