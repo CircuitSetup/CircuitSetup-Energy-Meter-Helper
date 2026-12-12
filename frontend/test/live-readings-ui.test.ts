@@ -110,8 +110,13 @@ it("clears baseline and sample history on disconnect with unchanged generation",
   el.snapshot = { ...el.snapshot!, connected: false };
   await el.updateComplete;
   expect(el.stage).toBe("idle");
+  let retries = 0;
+  el.addEventListener("retry-readings", () => retries++);
+  el.shadowRoot!.querySelector<HTMLButtonElement>("[data-retry-readings]")!.click();
+  expect(retries).toBe(1);
   el.snapshot = { ...el.snapshot!, connected: true };
   await el.updateComplete;
+  expect(el.shadowRoot!.querySelector("[data-retry-readings]")).toBeNull();
   expect(
     el.shadowRoot!.querySelector<HTMLButtonElement>("[data-capture]")!.disabled,
   ).toBe(true);

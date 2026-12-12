@@ -792,7 +792,7 @@ function leafChannels(value, label, count = 42) {
   if (new Set(channels).size !== channels.length || channels.some((entry) => entry < 1 || entry > count)) throw new Error(`${label} response is invalid`);
   return channels;
 }
-function totalSources(value, label, count = 42) {
+function totalSources(value, label, count = 42, draft = false) {
   const sources = array(value, label, 82).map((entry) => {
     const item = record(entry, label);
     if (item.kind === "channel") {
@@ -807,19 +807,22 @@ function totalSources(value, label, count = 42) {
     } else throw new Error(`${label} response is invalid`);
     return item;
   });
-  if (!sources.length || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
+  if (!draft && !sources.length || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
   return sources;
 }
-function advancedTotal(value, label, count = 42) {
+function advancedTotal(value, label, count = 42, draft = false) {
   const item = record(value, label);
   exactKeys(item, ["aggregate_id", "name", "role", "sources", "measurement_method", "energy_mode", "outputs", "origin"], label);
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id(item.aggregate_id, label))) throw new Error(`${label} response is invalid`);
-  string(item.name, label);
+  if (!draft || item.name !== "") string(item.name, label);
   enumeration(item.role, CIRCUIT_ROLES, label);
-  const sources = totalSources(item.sources, label, count);
+  const sources = totalSources(item.sources, label, count, draft);
   const method = enumeration(item.measurement_method, MEASUREMENT_METHODS, label);
   const cardinality = method === "two_ct_sum" ? 2 : method === "direct" ? void 0 : 1;
-  if (cardinality !== void 0 && (sources.length !== cardinality || sources.some((source) => source.kind !== "channel"))) throw new Error(`${label} response is invalid`);
+  if (cardinality !== void 0) {
+    const wrongCount = draft ? sources.length > cardinality : sources.length !== cardinality;
+    if (wrongCount || sources.some((source) => source.kind !== "channel")) throw new Error(`${label} response is invalid`);
+  }
   const energy = enumeration(item.energy_mode, ENERGY_MODES, label);
   totalOutputs(item.outputs, label);
   if (energy === "none" && record(item.outputs, label).kwh) throw new Error(`${label} response is invalid`);
@@ -1099,7 +1102,7 @@ function configurationFields(response, planTopology, label, draft = false) {
   const automatic = automaticSettings(configuration.automatic_totals, label);
   const candidates = array(totals.automatic_candidates, label, 4).map((entry) => record(entry, label));
   if (!draft && automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
-  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count));
+  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count, draft));
   const aggregateIds = new Set(aggregates.map((entry) => entry.aggregate_id));
   if (aggregateIds.size !== aggregates.length) throw new Error(`${label} response is invalid`);
   const knownAggregates = /* @__PURE__ */ new Set([...aggregateIds, ...candidates.map((entry) => entry.aggregate_id)]);
@@ -2102,18 +2105,23 @@ function readDraft(key, source) {
     if (item.source !== source.source_sha256) return quarantine(item);
     if (item.labels.some((item2) => item2.channel > source.topology.ct_count)) return null;
     if (item.meter) {
-      const base = source.configuration;
-      const meter = {
-        ...item.meter,
-        channels: item.meter.channels.map((ct, i4) => {
-          const saved = base.channels[i4];
-          const unchanged = saved && ct.model_id === saved.model_id && ct.custom_gain_ct === saved.custom_gain_ct && ct.reporting_multiplier === saved.reporting_multiplier;
-          return { ...ct, burden_output_acknowledged: Boolean(unchanged && saved.burden_output_acknowledged) };
-        }),
-        multi_reference_preparation_acknowledged: false,
-        totals_change_intent: { adopt_managed_totals: false, legacy_parent_decisions: [] }
-      };
-      item.meter = validateDraftConfiguration(source, meter);
+      try {
+        const base = source.configuration;
+        const meter = {
+          ...item.meter,
+          channels: item.meter.channels.map((ct, i4) => {
+            const saved = base.channels[i4];
+            const unchanged = saved && ct.model_id === saved.model_id && ct.custom_gain_ct === saved.custom_gain_ct && ct.reporting_multiplier === saved.reporting_multiplier;
+            return { ...ct, burden_output_acknowledged: Boolean(unchanged && saved.burden_output_acknowledged) };
+          }),
+          multi_reference_preparation_acknowledged: false,
+          totals_change_intent: { adopt_managed_totals: false, legacy_parent_decisions: [] }
+        };
+        item.meter = validateDraftConfiguration(source, meter);
+      } catch {
+        if (!item.labels.length) return null;
+        item.meter = null;
+      }
     }
     return item;
   } catch {
@@ -2840,7 +2848,10 @@ class LiveReadings extends i$2 {
         the draft only after your confirmation.
       </p>
       ${this.error || !s2?.connected ? b`<p class="warning" role="status">
-            ${this.error || "Meter offline. Waiting for live readings."}
+            ${this.error || (s2 ? "Meter offline." : "Connecting to meter…")}
+            ${this.error || s2 ? b`<button data-retry-readings
+              @click=${() => this.dispatchEvent(new CustomEvent("retry-readings"))}
+            >Retry connection</button>` : ""}
           </p>` : ""}
       <div data-guided>
         <h3>Identify a circuit</h3>
@@ -3199,6 +3210,7 @@ function visualCalibration(context) {
           </ul></details>` : A}
   </section>`;
 }
+const retryDelays = [2e3, 5e3, 15e3];
 class ReadingsFeed {
   constructor(update) {
     this.update = update;
@@ -3207,6 +3219,7 @@ class ReadingsFeed {
     this.error = "";
     this.device = null;
     this.scope = 0;
+    this.autoRetry = false;
     this.generation = -1;
   }
   stop() {
@@ -3216,6 +3229,8 @@ class ReadingsFeed {
     this.error = "";
     this.generation = -1;
     window.clearTimeout(this.timer);
+    window.clearTimeout(this.retryTimer);
+    this.retryTimer = void 0;
     this.tracker.clear();
     try {
       this.unsubscribe?.();
@@ -3223,17 +3238,31 @@ class ReadingsFeed {
     }
     delete this.unsubscribe;
   }
-  sync(api, device2) {
-    if (device2 === this.device && api) return;
+  sync(api, device2, autoRetry) {
+    if (device2 === this.device && api && autoRetry === this.autoRetry) return;
+    if (!api || !device2) return this.stop();
+    this.start(api, device2, autoRetry, 0);
+  }
+  start(api, device2, autoRetry, attempt) {
     this.stop();
-    if (!api || !device2) return;
+    this.autoRetry = autoRetry;
     this.device = device2;
     const current = this.scope;
+    const retry = () => {
+      const delay = retryDelays[attempt];
+      if (!autoRetry || delay === void 0 || this.retryTimer !== void 0) return;
+      this.retryTimer = window.setTimeout(() => {
+        if (this.scope !== current) return;
+        this.start(api, device2, true, attempt + 1);
+        this.update();
+      }, delay);
+    };
     const stale = () => {
       if (this.scope !== current) return;
-      this.error = "Readings interrupted. Waiting for fresh measurements.";
+      this.error = "Readings interrupted.";
       this.snapshot = null;
       this.tracker.clear();
+      retry();
       this.update();
     };
     this.timer = window.setTimeout(stale, 8e3);
@@ -3242,8 +3271,15 @@ class ReadingsFeed {
       this.generation = value.connection_generation;
       this.error = "";
       this.snapshot = value;
-      if (value.connected) this.tracker.observe(value);
-      else this.tracker.clear();
+      if (value.connected) {
+        window.clearTimeout(this.retryTimer);
+        this.retryTimer = void 0;
+        attempt = 0;
+        this.tracker.observe(value);
+      } else {
+        this.tracker.clear();
+        retry();
+      }
       window.clearTimeout(this.timer);
       this.timer = window.setTimeout(stale, 5e3);
       this.update();
@@ -3253,8 +3289,10 @@ class ReadingsFeed {
     }).catch(() => {
       if (this.scope !== current) return;
       window.clearTimeout(this.timer);
-      this.error = "Readings unavailable. Go back and retry when the meter is connected.";
+      this.error = "Readings unavailable.";
       this.snapshot = null;
+      this.tracker.clear();
+      retry();
       this.update();
     });
   }
@@ -6703,7 +6741,7 @@ class CircuitSetupPanel extends i$2 {
   updated(changed) {
     if ((changed.has("hass") || changed.has("panel")) && this.isConnected) void this.ensureApi(this.connectionGeneration);
     const streaming = this.surface === "live" || this.surface === "workflow" && ["calibration-plan", "voltage", "current"].includes(this.step);
-    if (this.isConnected) this.readings.sync(this.api, streaming && this.overview ? this.selectedDeviceId : null);
+    if (this.isConnected) this.readings.sync(this.api, streaming && this.overview ? this.selectedDeviceId : null, this.surface === "live");
     if (!this.error) this.lastFocusedError = "";
     if (this.error && this.error !== this.lastFocusedError) {
       this.lastFocusedError = this.error;
@@ -7027,16 +7065,18 @@ class CircuitSetupPanel extends i$2 {
     }) };
     this.drafts = new Map(this.inventory.channels.map((channel) => {
       const settings = configured.get(channel.channel);
-      const modelId = channel.selected_model_id ?? settings?.model_id ?? "";
+      const original = this.sourceMeterConfiguration?.meter.configuration.channels.find((item) => item.channel === channel.channel);
+      const legacyEdit = this.configurationMode === "legacy_editable" && settings && original && (settings.model_id !== original.model_id || settings.reporting_multiplier !== original.reporting_multiplier || settings.custom_gain_ct !== original.custom_gain_ct);
+      const modelId = legacyEdit ? settings.model_id : channel.selected_model_id ?? settings?.model_id ?? "";
       const preset = inventory.catalog.presets.find((item) => item.model_id === modelId);
       return [channel.channel, {
-        name: channel.name,
+        name: settings?.name ?? channel.name,
         modelId,
-        multiplier: channel.reporting_multiplier,
+        multiplier: legacyEdit ? settings.reporting_multiplier : channel.reporting_multiplier,
         customGainCt: modelId === "custom" ? settings?.custom_gain_ct ?? channel.raw_gain_ct * channel.reporting_multiplier : void 0,
         burdenAcknowledged: settings?.burden_output_acknowledged ?? (channel.selection_verified_against_config && (modelId === "custom" || preset?.requires_burden_jumper_cut === true)),
         expanded: false,
-        preserveExistingGain: this.configurationMode === "legacy_editable" && !channel.selection_verified_against_config && channel.raw_gain_ct > 0,
+        preserveExistingGain: this.configurationMode === "legacy_editable" && !legacyEdit && !channel.selection_verified_against_config && channel.raw_gain_ct > 0,
         multiplierMode: "automatic"
       }];
     }));
@@ -7475,6 +7515,10 @@ class CircuitSetupPanel extends i$2 {
       ${!writable ? b`<p class="info-band">Read only. Naming circuits requires a confirmed, editable configuration.</p>` : A}
       <csem-live-readings .snapshot=${this.readings.snapshot} .inventory=${inventory}
         .ctCount=${this.topology.ct_count} .writable=${writable} .error=${this.readings.error}
+        @retry-readings=${() => {
+      this.readings.stop();
+      this.requestUpdate();
+    }}
         @back=${() => this.liveFromCircuits ? this.navigate("ct") : this.showHome()}
         @confirm-circuits=${(event) => {
       if (!writable || !this.readings.snapshot?.connected || this.readings.error) return;

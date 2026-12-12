@@ -6,7 +6,7 @@ async function idleMeter(page: Page, addons = 0) {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/firmware_index.json", route => route.fulfill({json:[]}));
-  let sample: ((watts: number) => void) | null = null;
+  let sample: ((watts: number | null) => void) | null = null;
   await page.routeWebSocket("**/api/websocket", socket => {
     socket.send(JSON.stringify({type:"auth_required"}));
     socket.onMessage(async raw => {
@@ -22,8 +22,8 @@ async function idleMeter(page: Page, addons = 0) {
         result = null;
         let sampleId = 0;
         sample = watts => socket.send(JSON.stringify({type:"event",id:frame.id,event:{
-          device_id:"meter-1",connected:true,connection_generation:1,voltage_references:[],
-          channels:[{channel:1,amps:null,watts:{value:watts,unit:"W",stale:false,age_seconds:0.2,
+          device_id:"meter-1",connected:watts !== null,connection_generation:1,voltage_references:[],
+          channels:[{channel:1,amps:null,watts:watts === null ? null : {value:watts,unit:"W",stale:false,age_seconds:0.2,
             connection_generation:1,sample_id:String(++sampleId)}}]}}));
       } else {
         const response = await page.request.post(endpoint,{data:frame});
@@ -38,8 +38,30 @@ async function idleMeter(page: Page, addons = 0) {
   });
   await page.goto("/test/harness.html");
   await expect(page.getByRole("heading",{name:"CircuitSetup meter"})).toBeVisible();
-  return {operations,errors, send:(watts:number)=>sample!(watts)};
+  return {operations,errors, send:(watts:number | null)=>sample!(watts)};
 }
+
+test("live readings reconnect automatically and allow immediate retry without reopening", async ({page}) => {
+  const {send,operations,errors} = await idleMeter(page);
+  const count = () => operations.filter(op => op === "subscribe_meter_readings").length;
+  await page.locator("[data-action=live]").click();
+  await expect.poll(count).toBe(1);
+  send(125);
+  await expect(page.getByText("125.00 W", {exact:true})).toBeVisible();
+  send(null);
+  const retry = page.getByRole("button", {name:"Retry connection"});
+  await expect(retry).toBeVisible();
+  await expect.poll(count, {timeout:10000}).toBe(2);
+  send(250);
+  await expect(page.getByText("250.00 W", {exact:true})).toBeVisible();
+  send(null);
+  await retry.click();
+  await expect.poll(count).toBe(3);
+  send(375);
+  await expect(page.getByText("375.00 W", {exact:true})).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
 
 for (const [width,addons] of [[390,6],[320,1],[1280,0]] as const) {
   test(`${width}px circuit editor, independent drafts, direct correction and review`,async({page},info)=>{

@@ -238,7 +238,10 @@ export class LiveReadings extends LitElement {
       </p>
       ${this.error || !s?.connected
         ? html`<p class="warning" role="status">
-            ${this.error || "Meter offline. Waiting for live readings."}
+            ${this.error || (s ? "Meter offline." : "Connecting to meter…")}
+            ${this.error || s ? html`<button data-retry-readings
+              @click=${() => this.dispatchEvent(new CustomEvent("retry-readings"))}
+            >Retry connection</button>` : ""}
           </p>`
         : ""}
       <div data-guided>

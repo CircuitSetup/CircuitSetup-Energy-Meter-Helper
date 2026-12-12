@@ -175,3 +175,94 @@ def test_matching_names_are_skipped_for_safe_partial_retry():
     )
     assert all(item["metric"] != "amps" for item in result["changes"])
     assert {"channel": 1, "metric": "amps", "reason": "unchanged"} in result["skipped"]
+
+
+def test_preview_refuses_swapped_native_ct_names():
+    sensors, registry = setup()
+    result = label_preview(
+        sensors,
+        1,
+        (N(channel=2, name="CT1"),),
+        registry,
+        "meter",
+        MAC,
+        ({"channel": 2, "name": "Wrong"},),
+        False,
+    )
+    assert result["changes"] == []
+
+
+def test_preview_refuses_cross_channel_or_cross_board_metrics():
+    from dataclasses import replace
+
+    sensors, _registry = setup()
+    for bad in (
+        replace(sensors[1], object_id="ct2watts"),
+        replace(sensors[1], device_id=9),
+    ):
+        entities = [sensors[0], bad]
+        result = label_preview(
+            entities,
+            1,
+            (N(channel=1, name="CT1"),),
+            Registry(entities),
+            "meter",
+            MAC,
+            ({"channel": 1, "name": "Kitchen"},),
+            False,
+        )
+        assert [item["metric"] for item in result["changes"]] == ["amps"]
+
+
+def test_preview_retains_official_power_factor_id():
+    sensors, _registry = setup()
+    sensors.append(SensorInfo(key=4, object_id="ct1pf", name="CT1 Power Factor"))
+    result = label_preview(
+        sensors,
+        1,
+        (N(channel=1, name="CT1"),),
+        Registry(sensors),
+        "meter",
+        MAC,
+        ({"channel": 1, "name": "Kitchen"},),
+        False,
+    )
+    assert result["changes"][-1]["new_name"] == "Kitchen Power Factor"
+
+
+def test_preview_supports_custom_generated_ids_with_verified_current_binding():
+    from custom_components.circuitsetup_energy_meter_helper.entity_catalog import (
+        EntityCatalog,
+    )
+
+    sensors = [
+        SensorInfo(
+            key=1,
+            object_id="kitchen_amps",
+            name="Kitchen Amps",
+            unit_of_measurement="A",
+        ),
+        SensorInfo(
+            key=2,
+            object_id="kitchen_watts",
+            name="Kitchen Watts",
+            unit_of_measurement="W",
+        ),
+    ]
+    catalog = EntityCatalog(sensors, 1)
+    binding = N(
+        native=False,
+        channels=(N(channel=1, current_sensor=N(descriptor=catalog.entities[0])),),
+    )
+    result = label_preview(
+        sensors,
+        1,
+        (N(channel=1, name="Kitchen"),),
+        Registry(sensors),
+        "meter",
+        MAC,
+        ({"channel": 1, "name": "New"},),
+        False,
+        binding=binding,
+    )
+    assert [item["metric"] for item in result["changes"]] == ["amps", "watts"]

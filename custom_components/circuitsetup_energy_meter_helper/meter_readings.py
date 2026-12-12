@@ -3,7 +3,7 @@
 import math
 from typing import Any
 
-from .ha_labels import proven_sensors
+from .ha_labels import matches_sensor_id, proven_sensors
 
 
 def readings_snapshot(
@@ -55,13 +55,18 @@ def readings_snapshot(
         }
 
     sensors = (
-        proven_sensors(api.entities, generation, channels) if generation > 0 else {}
+        proven_sensors(api.entities, generation, channels, binding)
+        if generation > 0
+        else {}
     )
     if binding is not None:
         for channel in binding.channels:
-            sensors.setdefault(channel.channel, {})["amps"] = (
-                channel.current_sensor.descriptor
-            )
+            # A name-based binding can point at another CT after a Builder
+            # rename. Keep the channel visible, but suppress conflicting data.
+            current = channel.current_sensor.descriptor
+            metrics = sensors.setdefault(channel.channel, {})
+            if matches_sensor_id(current, channel.channel, "Amps", bound=True):
+                metrics["amps"] = current
     references = {}
     if binding is not None:
         for group in binding.groups:

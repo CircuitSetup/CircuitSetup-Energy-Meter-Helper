@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
 from homeassistant.util.json import load_json
 
 from .ct_catalog import REPORTING_MULTIPLIERS
@@ -298,7 +299,10 @@ class _HelperStorage(Store[dict[str, Any]]):
         """Require disk evidence because Home Assistant logs some save failures."""
         if self.hass.state is CoreState.stopping:
             raise OSError("durable storage write is unavailable during shutdown")
-        await self.async_save(data)
+        try:
+            await self.async_save(data)
+        except WriteError as error:
+            raise OSError("durable storage write failed") from error
         persisted = await self.hass.async_add_executor_job(load_json, self.path)
         if persisted != {
             "version": self.version,

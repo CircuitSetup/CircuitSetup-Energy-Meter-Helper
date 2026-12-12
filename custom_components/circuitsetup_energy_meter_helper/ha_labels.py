@@ -1,5 +1,6 @@
 """Conservative grouping of public native CT sensors for registry display names."""
 
+import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -8,7 +9,8 @@ from aioesphomeapi.model import build_device_unique_id
 
 from .config_document import ESPHomeConfigDocument
 from .ct_inventory import _esphome_object_id
-from .entity_catalog import EntityCatalog
+from .entity_binding import MeterBinding
+from .entity_catalog import EntityCatalog, EntityDescriptor
 from .meter_inventory import _plain_sensor_scalar, _root_sensor_items
 
 # Only these official, individual CT measurements are eligible. Shared voltage,
@@ -24,26 +26,66 @@ METRICS = (
 )
 
 
+def matches_sensor_id(
+    sensor: EntityDescriptor, channel: int, suffix: str, bound: bool
+) -> bool:
+    """Reject a different native CT even if its name matches the Builder file."""
+    object_id = sensor.object_id.casefold()
+    metric = _esphome_object_id(suffix)
+    if object_id in {f"ct{channel}{metric}", f"ct{channel}_{metric}"}:
+        return True
+    if suffix == "Power Factor" and object_id == f"ct{channel}pf":
+        return True
+    # Some meters generate the object ID from the configured name. Never
+    # let that fallback override a native channel number or a missing binding.
+    prefix = re.match(r"ct([0-9]+)", object_id)
+    return (
+        bound
+        and (prefix is None or prefix[1] == str(channel))
+        and object_id == _esphome_object_id(sensor.name)
+    )
+
+
 def proven_sensors(
-    entities: Iterable[Any], generation: int, channels: Iterable[Any]
-) -> dict[int, dict[str, Any]]:
+    entities: Iterable[Any],
+    generation: int,
+    channels: Iterable[Any],
+    binding: MeterBinding | None = None,
+) -> dict[int, dict[str, EntityDescriptor]]:
     """Require exact configured native names, units and one-to-one object identity."""
     catalog = EntityCatalog(entities, generation)
-    result: dict[int, dict[str, Any]] = {}
-    for channel in channels:
+    anchors = (
+        {item.channel: item.current_sensor.descriptor for item in binding.channels}
+        if binding
+        else {}
+    )
+    # bind_native_meter has already checked the exact default CT names.
+    names = (
+        [(number, f"CT{number}") for number in anchors]
+        if binding and binding.native
+        else [(item.channel, item.name) for item in channels]
+    )
+    result: dict[int, dict[str, EntityDescriptor]] = {}
+    for number, name in names:
         metrics = {}
         for metric, suffix, unit in METRICS:
-            candidates = catalog.by_name_unit(
-                "sensor", f"{channel.name} {suffix}", unit
-            )
+            candidates = catalog.by_name_unit("sensor", f"{name} {suffix}", unit)
             if (
                 len(candidates) == 1
                 and len(catalog.by_object_id("sensor", candidates[0].object_id)) == 1
+                and matches_sensor_id(candidates[0], number, suffix, number in anchors)
             ):
                 metrics[metric] = candidates[0]
         # An installed CT current sensor anchors all related measurement ownership.
-        if "amps" in metrics:
-            result[channel.channel] = metrics
+        if "amps" in metrics and (
+            number not in anchors or metrics["amps"] == anchors[number]
+        ):
+            anchor = metrics["amps"]
+            result[number] = {
+                metric: sensor
+                for metric, sensor in metrics.items()
+                if sensor.device_id == anchor.device_id
+            }
     keys = [
         sensor.raw_key for metrics in result.values() for sensor in metrics.values()
     ]
@@ -64,6 +106,7 @@ def label_preview(
     changes: tuple[Mapping[str, Any], ...],
     replace_custom_names: bool,
     document: ESPHomeConfigDocument | None = None,
+    binding: MeterBinding | None = None,
 ) -> dict[str, Any]:
     """Return only targets corroborated by native metadata and ESPHome registry IDs."""
     channels = tuple(channels)
@@ -82,7 +125,7 @@ def label_preview(
         ):
             raise ValueError("label changes are malformed")
         requested[channel] = name.strip()
-    sensors = proven_sensors(entities, generation, channels)
+    sensors = proven_sensors(entities, generation, channels, binding)
     energy_suffixes = {}
     if document is not None:
         catalog = EntityCatalog(entities, generation)
@@ -123,6 +166,7 @@ def label_preview(
             if (
                 len(matches) != 1
                 or len(catalog.by_object_id("sensor", matches[0].object_id)) != 1
+                or matches[0].device_id != power.device_id
             ):
                 continue
             metrics["energy"] = matches[0]

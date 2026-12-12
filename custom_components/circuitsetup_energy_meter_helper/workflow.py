@@ -393,6 +393,17 @@ class _PlanHandle:
     issued_total_candidate_ids: set[str] = field(default_factory=set)
     existing_circuit_channels: frozenset[frozenset[int]] = frozenset()
 
+    def display_binding(
+        self, catalog: EntityCatalog, document: ESPHomeConfigDocument
+    ) -> MeterBinding | None:
+        """Corroborate configured names when the meter exposes calibration controls."""
+        try:
+            return bind_meter(catalog, self.topology,
+                {key: scalar.value for key, scalar in document.substitutions.items()})
+        except ValueError:
+            # Only independently identified channels are eligible without a binding.
+            return None
+
     def scrub(self) -> None:
         self.snapshot = ESPHomeConfigSnapshot("expired.yaml", "", "0" * 64)
         self.issued_total_candidate_ids.clear()
@@ -1396,8 +1407,7 @@ class EntryWorkflow:
                 catalog = EntityCatalog(api.entities, api.connection_generation)
                 if plan is not None:
                     document = ESPHomeConfigDocument.parse(plan.snapshot.content)
-                    binding = bind_meter(catalog, plan.topology,
-                        {key: scalar.value for key, scalar in document.substitutions.items()})
+                    binding = plan.display_binding(catalog, document)
                 else:
                     binding = bind_native_meter(catalog, topology_from_native(device.project_name))
             except ValueError:
@@ -1437,15 +1447,29 @@ class EntryWorkflow:
         for plan in self._plans.values():
             if plan.device_id != device_id:
                 continue
-            for ct in plan.inventory.ct_inventory.channels:
-                matches = [item for item in registry.entities.values()
-                    if getattr(item, "config_entry_id", None) == device_id
-                    and getattr(item, "platform", None) == "esphome"
-                    and getattr(item, "original_name", None) == f"{ct.name} Amps"]
-                label = matches[0].name if len(matches) == 1 else None
-                if isinstance(label, str) and label.endswith(" Amps"):
-                    label = label[:-5]
-                labels.append({"channel": ct.channel, "name": label})
+            from .ha_labels import label_preview
+
+            # HA already has native metadata before this panel opens a Helper
+            # connection. Use it for display only, never for a rename operation.
+            entities = api.entities if api is not None else ()
+            generation = api.connection_generation if api is not None else 0
+            if not entities:
+                cached = getattr(runtime, "info", None)
+                if isinstance(cached, Mapping):
+                    entities = tuple(item for group in cached.values()
+                        if isinstance(group, Mapping) for item in group.values())
+                    generation = 1  # Local catalog only. The overview reports the actual generation.
+            channels = plan.inventory.ct_inventory.channels
+            labels = [{"channel": ct.channel, "name": None} for ct in channels]
+            if entities and generation > 0:
+                try:
+                    catalog = EntityCatalog(entities, generation)
+                except ValueError:
+                    break
+                document = ESPHomeConfigDocument.parse(plan.snapshot.content)
+                preview = label_preview(entities, generation, channels, registry, device_id,
+                    plan.mac, (), False, binding=plan.display_binding(catalog, document))
+                labels = preview["channel_names"]
             break
         data = await self._store.async_load()
         saved = data.get("meters", {}).get(self._mac(device_id), {})
@@ -1477,10 +1501,12 @@ class EntryWorkflow:
         if getattr(api, "esphome_entry_id", device_id) != device_id:
             raise WorkflowHandleError("native API device identity changed")
         await api.async_connect()
+        document = ESPHomeConfigDocument.parse(plan.snapshot.content)
+        binding = plan.display_binding(EntityCatalog(api.entities, api.connection_generation), document)
         result = label_preview(api.entities, api.connection_generation,
             plan.inventory.ct_inventory.channels, er.async_get(self._hass),
             device_id, plan.mac, changes, replace_custom_names,
-            ESPHomeConfigDocument.parse(plan.snapshot.content) if plan.snapshot.configuration_authoritative else None)
+            document if plan.snapshot.configuration_authoritative else None, binding)
         preview_id = uuid4().hex
         result["preview_id"] = preview_id
         self._label_previews.clear()

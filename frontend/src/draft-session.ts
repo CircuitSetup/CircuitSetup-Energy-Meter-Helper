@@ -67,19 +67,25 @@ export function readDraft(key: string | null, source: MeterConfiguration): Draft
     if (item.source !== source.source_sha256) return quarantine(item);
     if (item.labels.some(item => item.channel > source.topology.ct_count)) return null;
     if (item.meter) {
-      const base = source.configuration;
-      const meter = {
-        ...item.meter,
-        channels: item.meter.channels.map((ct,i) => {
-          const saved = base.channels[i];
-          const unchanged = saved && ct.model_id === saved.model_id && ct.custom_gain_ct === saved.custom_gain_ct
-            && ct.reporting_multiplier === saved.reporting_multiplier;
-          return { ...ct, burden_output_acknowledged: Boolean(unchanged && saved.burden_output_acknowledged) };
-        }),
-        multi_reference_preparation_acknowledged: false,
-        totals_change_intent: { adopt_managed_totals: false, legacy_parent_decisions: [] },
-      };
-      item.meter = validateDraftConfiguration(source, meter);
+      try {
+        const base = source.configuration;
+        const meter = {
+          ...item.meter,
+          channels: item.meter.channels.map((ct,i) => {
+            const saved = base.channels[i];
+            const unchanged = saved && ct.model_id === saved.model_id && ct.custom_gain_ct === saved.custom_gain_ct
+              && ct.reporting_multiplier === saved.reporting_multiplier;
+            return { ...ct, burden_output_acknowledged: Boolean(unchanged && saved.burden_output_acknowledged) };
+          }),
+          multi_reference_preparation_acknowledged: false,
+          totals_change_intent: { adopt_managed_totals: false, legacy_parent_decisions: [] },
+        };
+        item.meter = validateDraftConfiguration(source, meter);
+      } catch {
+        // An incompatible meter edit must not erase independent HA label edits.
+        if (!item.labels.length) return null;
+        item.meter = null;
+      }
     }
     return item;
   } catch {

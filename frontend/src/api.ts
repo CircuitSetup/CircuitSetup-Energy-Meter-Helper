@@ -286,7 +286,7 @@ function leafChannels(value: unknown, label: string, count = 42): number[] {
   return channels;
 }
 
-function totalSources(value: unknown, label: string, count = 42): Record<string, unknown>[] {
+function totalSources(value: unknown, label: string, count = 42, draft = false): Record<string, unknown>[] {
   const sources = array(value, label, 82).map((entry) => {
     const item = record(entry, label);
     if (item.kind === "channel") { exactKeys(item, ["kind", "channel"], label); leafChannels([item.channel], label, count); }
@@ -295,19 +295,24 @@ function totalSources(value: unknown, label: string, count = 42): Record<string,
     else throw new Error(`${label} response is invalid`);
     return item;
   });
-  if (!sources.length || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
+  if ((!draft && !sources.length) || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
   return sources;
 }
 
-function advancedTotal(value: unknown, label: string, count = 42): Record<string, unknown> {
+function advancedTotal(value: unknown, label: string, count = 42, draft = false): Record<string, unknown> {
   const item = record(value, label);
   exactKeys(item, ["aggregate_id", "name", "role", "sources", "measurement_method", "energy_mode", "outputs", "origin"], label);
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id(item.aggregate_id, label))) throw new Error(`${label} response is invalid`);
-  string(item.name, label); enumeration(item.role, CIRCUIT_ROLES, label);
-  const sources = totalSources(item.sources, label, count);
+  if (!draft || item.name !== "") string(item.name, label);
+  enumeration(item.role, CIRCUIT_ROLES, label);
+  // Persist unfinished source selection only in UI drafts. Response validation stays strict.
+  const sources = totalSources(item.sources, label, count, draft);
   const method = enumeration(item.measurement_method, MEASUREMENT_METHODS, label);
   const cardinality = method === "two_ct_sum" ? 2 : method === "direct" ? undefined : 1;
-  if (cardinality !== undefined && (sources.length !== cardinality || sources.some((source) => source.kind !== "channel"))) throw new Error(`${label} response is invalid`);
+  if (cardinality !== undefined) {
+    const wrongCount = draft ? sources.length > cardinality : sources.length !== cardinality;
+    if (wrongCount || sources.some(source => source.kind !== "channel")) throw new Error(`${label} response is invalid`);
+  }
   const energy = enumeration(item.energy_mode, ENERGY_MODES, label); totalOutputs(item.outputs, label);
   if (energy === "none" && record(item.outputs, label).kwh) throw new Error(`${label} response is invalid`);
   enumeration(item.origin, new Set(["advanced", "migrated"]), label);
@@ -474,7 +479,7 @@ function configurationFields(response: PublicRecord, planTopology: MeterTopology
   const automatic = automaticSettings(configuration.automatic_totals, label);
   const candidates = array(totals.automatic_candidates, label, 4).map((entry) => record(entry, label));
   if (!draft && automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
-  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count));
+  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count, draft));
   const aggregateIds = new Set(aggregates.map((entry) => entry.aggregate_id));
   if (aggregateIds.size !== aggregates.length) throw new Error(`${label} response is invalid`);
   const knownAggregates = new Set([...aggregateIds, ...candidates.map((entry) => entry.aggregate_id)]);

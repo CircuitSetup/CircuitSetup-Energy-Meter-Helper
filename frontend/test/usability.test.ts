@@ -91,6 +91,25 @@ it("keeps Kitchen in HA only and persists both drafts across reload without writ
   expect(messages.some(m=>String(m.type).endsWith("/set_ha_labels"))).toBe(false);
 });
 
+it("displays the restored legacy name after confirming the profile again", async () => {
+  const {total_details, ...meter} = meterResponse();
+  meter.capabilities.semantic_source = "legacy_inferred";
+  const open = async () => {
+    const root = await mount("alice", "a", {get_meter_configuration:meter});
+    await click(root, ".existing-configuration .primary");
+    await click(root, '[aria-label="Confirm electrical profile"]');
+    await click(root, ctr);
+    return root;
+  };
+  const root = await open();
+  await typeName(root, "Kitchen");
+  document.body.replaceChildren();
+  const restored = await open();
+  expect(name(restored).value).toBe("Kitchen");
+  await click(restored, '[aria-label="Undo CT1"]');
+  expect(name(restored).value).toBe("CT1");
+});
+
 it("isolates tab drafts by user and quarantines edits against changed YAML",async()=>{
   const root=await mount();
   await click(root,ctr);

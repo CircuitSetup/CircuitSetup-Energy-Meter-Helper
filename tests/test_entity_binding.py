@@ -980,3 +980,68 @@ def test_readings_subscription_unsubscribe_cancels_owned_task(monkeypatch: pytes
         await asyncio.sleep(0)
         assert task.cancelled() and not workflow._reading_tasks
     asyncio.run(scenario_owned())
+
+
+def test_overview_uses_ha_metadata_before_helper_connects(monkeypatch: pytest.MonkeyPatch) -> None:
+    workflow, registry, calls = _label_workflow(monkeypatch)
+    plan = next(iter(workflow._plans.values()))
+    channels = plan.inventory.ct_inventory.channels
+    plan.inventory = replace(plan.inventory, ct_inventory=replace(plan.inventory.ct_inventory,
+        channels=(replace(channels[0], name="Kitchen"), *channels[1:])))
+    plan.snapshot = replace(plan.snapshot, content=plan.snapshot.content.replace("ct1_name: 'CT1'", "ct1_name: 'Kitchen'"))
+    cached = {}
+    for item in workflow._api.entities:
+        if item.name.startswith("CT1 "):
+            name = item.name.replace("CT1 ", "Kitchen ")
+            item = replace(item, name=name, object_id=_esphome_object_id(name))
+            if isinstance(item, ApiSensorInfo):
+                entry = registry.entities["sensor.meter_ct1amps"]
+                entry.unique_id = build_device_unique_id(plan.mac, item)
+                entry.name = "Kitchen lights Amps"
+        cached.setdefault(type(item), {})[item.device_id, item.key] = item
+    workflow._entry("meter").runtime_data = SimpleNamespace(info=cached, available=True)
+    workflow._api.entities = ()
+    workflow._api.connection_generation = 0
+
+    async def load():
+        return {"meters": {}}
+
+    monkeypatch.setattr(workflow._store, "async_load", load)
+    baseline = calls.copy()
+    result = run(workflow.async_get_meter_overview("meter"))
+    assert result["ha_labels"][0] == {"channel": 1, "name": "Kitchen lights"}
+    assert calls == baseline
+
+
+def test_overview_refuses_swapped_builder_ct_names(monkeypatch):
+    workflow, registry, _calls = _label_workflow(monkeypatch)
+    plan = next(iter(workflow._plans.values()))
+    channels = plan.inventory.ct_inventory.channels
+    plan.inventory = replace(plan.inventory, ct_inventory=replace(plan.inventory.ct_inventory,
+        channels=(replace(channels[0], name="CT2"), replace(channels[1], name="CT1"), *channels[2:])))
+    for entry in registry.entities.values():
+        entry.original_name = next(item.name for item in workflow._api.entities if build_device_unique_id("aabbccddeeff", item) == entry.unique_id)
+        entry.name = "Wrong Amps"
+    async def load():
+        return {"meters": {}}
+    monkeypatch.setattr(workflow._store, "async_load", load)
+    result = run(workflow.async_get_meter_overview("meter"))
+    assert result["ha_labels"][:2] == [{"channel": 1, "name": None}, {"channel": 2, "name": None}]
+
+
+def test_grouped_labels_refuse_builder_names_swapped_since_firmware(monkeypatch):
+    workflow, registry, _calls = _label_workflow(monkeypatch)
+    original = workflow._builder.async_get_config
+    async def swapped(configuration):
+        snapshot = await original(configuration)
+        content = snapshot.content.replace("ct1_name: 'CT1'", "ct1_name: 'CT2'").replace("ct2_name: 'CT2'", "ct2_name: 'CT1'")
+        return replace(snapshot, content=content, sha256=sha256(content.encode()).hexdigest())
+    monkeypatch.setattr(workflow._builder, "async_get_config", swapped)
+    run(workflow.async_get_ct_inventory("meter"))
+    plan = next(item for item in workflow._plans.values() if "ct1_name: 'CT2'" in item.snapshot.content)
+    changes = ({"channel": 1, "name": "Kitchen"},)
+    preview = run(workflow.async_preview_ha_labels("meter", plan.plan_id, plan.snapshot.sha256, changes))
+    assert preview["changes"] == []
+    run(workflow.async_set_ha_labels("meter", plan.plan_id, plan.snapshot.sha256,
+        changes, preview_id=preview["preview_id"]))
+    assert all(item.name is None for item in registry.entities.values())

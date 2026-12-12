@@ -324,7 +324,7 @@ export class CircuitSetupPanel extends LitElement {
     if ((changed.has("hass") || changed.has("panel")) && this.isConnected) void this.ensureApi(this.connectionGeneration);
     const streaming = this.surface === "live" || this.surface === "workflow"
       && ["calibration-plan", "voltage", "current"].includes(this.step);
-    if (this.isConnected) this.readings.sync(this.api, streaming && this.overview ? this.selectedDeviceId : null);
+    if (this.isConnected) this.readings.sync(this.api, streaming && this.overview ? this.selectedDeviceId : null, this.surface === "live");
     if (!this.error) this.lastFocusedError = "";
     if (this.error && this.error !== this.lastFocusedError) {
       this.lastFocusedError = this.error;
@@ -670,19 +670,23 @@ export class CircuitSetupPanel extends LitElement {
     }) };
     this.drafts = new Map(this.inventory.channels.map((channel) => {
       const settings = configured.get(channel.channel);
-      const modelId = channel.selected_model_id ?? settings?.model_id ?? "";
+      const original = this.sourceMeterConfiguration?.meter.configuration.channels.find((item) => item.channel === channel.channel);
+      const legacyEdit = this.configurationMode === "legacy_editable" && settings && original
+        && (settings.model_id !== original.model_id || settings.reporting_multiplier !== original.reporting_multiplier
+          || settings.custom_gain_ct !== original.custom_gain_ct);
+      const modelId = legacyEdit ? settings.model_id : channel.selected_model_id ?? settings?.model_id ?? "";
       const preset = inventory.catalog.presets.find((item) => item.model_id === modelId);
       return [channel.channel, {
-        name: channel.name,
+        name: settings?.name ?? channel.name,
         modelId,
-        multiplier: channel.reporting_multiplier,
+        multiplier: legacyEdit ? settings.reporting_multiplier : channel.reporting_multiplier,
         customGainCt: modelId === "custom"
           ? settings?.custom_gain_ct ?? channel.raw_gain_ct * channel.reporting_multiplier : undefined,
         burdenAcknowledged: settings?.burden_output_acknowledged
           ?? (channel.selection_verified_against_config
             && (modelId === "custom" || preset?.requires_burden_jumper_cut === true)),
         expanded: false,
-        preserveExistingGain: this.configurationMode === "legacy_editable" && !channel.selection_verified_against_config && channel.raw_gain_ct > 0,
+        preserveExistingGain: this.configurationMode === "legacy_editable" && !legacyEdit && !channel.selection_verified_against_config && channel.raw_gain_ct > 0,
         multiplierMode: "automatic" as const,
       }];
     }));
@@ -1136,6 +1140,10 @@ export class CircuitSetupPanel extends LitElement {
       ${!writable ? html`<p class="info-band">Read only. Naming circuits requires a confirmed, editable configuration.</p>` : nothing}
       <csem-live-readings .snapshot=${this.readings.snapshot} .inventory=${inventory}
         .ctCount=${this.topology!.ct_count} .writable=${writable} .error=${this.readings.error}
+        @retry-readings=${() => {
+          this.readings.stop();
+          this.requestUpdate();
+        }}
         @back=${() => this.liveFromCircuits ? this.navigate("ct") : this.showHome()}
         @confirm-circuits=${(event: CustomEvent<{ channels: number[]; name: string }>) => {
           if (!writable || !this.readings.snapshot?.connected || this.readings.error) return;

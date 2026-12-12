@@ -57,6 +57,8 @@ is offline, reconnect it and use **Retry connection**.
   a baseline, switch an appliance on or off, and compare the changes.
   Other loads can change at the same time. Confirm the CT yourself. Selecting
   two CTs adds L1 and L2 names to the meter draft. Nothing is installed.
+  If readings stop, Helper retries the connection up to three times. Select
+  **Retry connection** to try immediately. Capture a new baseline after reconnecting.
 - **Calibrate** uses saved meter settings. Without an editable ESPHome Device
   Builder file, readings and calibration remain available. Editing circuits,
   measurement packages and totals requires an editable configuration.
@@ -67,7 +69,9 @@ is offline, reconnect it and use **Retry connection**.
 sensor and entity ID, then select **Save Home Assistant names**. Helper keeps
 existing custom names unless you explicitly include them in a new review.
 Only verified individual CT sensors are eligible, including energy sensors
-when their source can be confirmed. Display-name edits leave entity IDs,
+when their source can be confirmed. If a name in Device Builder conflicts
+with the channel reported by the meter, Helper skips the affected sensors.
+Display-name edits leave entity IDs,
 history and firmware unchanged. If some edits fail, review the remaining names
 before retrying.
 
@@ -79,6 +83,7 @@ can save its settings without an upload.
 
 Drafts are scoped to the signed-in user, Helper entry, meter and browser tab.
 Reloading the same tab can restore them when session storage is available.
+You can resume a partially configured total. Finish choosing its sources before review.
 Closing the tab can lose unsaved edits. If the source changes, review the
 previous draft before discarding it and reapplying the edits you still want.
 Confirmations must be made again. **Continue to calibration with saved
