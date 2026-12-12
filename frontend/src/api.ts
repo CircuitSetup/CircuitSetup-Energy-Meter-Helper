@@ -1,3 +1,5 @@
+import { parseMeterReadings, type MeterReadings } from "./live-data";
+import type { LabelChange } from "./draft-session";
 import type {
   ActiveWork,
   BoardPackageOptions,
@@ -35,6 +37,7 @@ import type { FirmwareOption } from "./firmware-installer";
 import type { TotalGraphPreview } from "./types";
 
 export interface HomeAssistant {
+  user?: { id: string };
   callWS<T>(message: Record<string, unknown>): Promise<T>;
   connection: {
     subscribeMessage<T>(
@@ -283,7 +286,7 @@ function leafChannels(value: unknown, label: string, count = 42): number[] {
   return channels;
 }
 
-function totalSources(value: unknown, label: string, count = 42): Record<string, unknown>[] {
+function totalSources(value: unknown, label: string, count = 42, draft = false): Record<string, unknown>[] {
   const sources = array(value, label, 82).map((entry) => {
     const item = record(entry, label);
     if (item.kind === "channel") { exactKeys(item, ["kind", "channel"], label); leafChannels([item.channel], label, count); }
@@ -292,19 +295,24 @@ function totalSources(value: unknown, label: string, count = 42): Record<string,
     else throw new Error(`${label} response is invalid`);
     return item;
   });
-  if (!sources.length || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
+  if ((!draft && !sources.length) || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
   return sources;
 }
 
-function advancedTotal(value: unknown, label: string, count = 42): Record<string, unknown> {
+function advancedTotal(value: unknown, label: string, count = 42, draft = false): Record<string, unknown> {
   const item = record(value, label);
   exactKeys(item, ["aggregate_id", "name", "role", "sources", "measurement_method", "energy_mode", "outputs", "origin"], label);
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id(item.aggregate_id, label))) throw new Error(`${label} response is invalid`);
-  string(item.name, label); enumeration(item.role, CIRCUIT_ROLES, label);
-  const sources = totalSources(item.sources, label, count);
+  if (!draft || item.name !== "") string(item.name, label);
+  enumeration(item.role, CIRCUIT_ROLES, label);
+  // Persist unfinished source selection only in UI drafts. Response validation stays strict.
+  const sources = totalSources(item.sources, label, count, draft);
   const method = enumeration(item.measurement_method, MEASUREMENT_METHODS, label);
   const cardinality = method === "two_ct_sum" ? 2 : method === "direct" ? undefined : 1;
-  if (cardinality !== undefined && (sources.length !== cardinality || sources.some((source) => source.kind !== "channel"))) throw new Error(`${label} response is invalid`);
+  if (cardinality !== undefined) {
+    const wrongCount = draft ? sources.length > cardinality : sources.length !== cardinality;
+    if (wrongCount || sources.some(source => source.kind !== "channel")) throw new Error(`${label} response is invalid`);
+  }
   const energy = enumeration(item.energy_mode, ENERGY_MODES, label); totalOutputs(item.outputs, label);
   if (energy === "none" && record(item.outputs, label).kwh) throw new Error(`${label} response is invalid`);
   enumeration(item.origin, new Set(["advanced", "migrated"]), label);
@@ -399,6 +407,29 @@ function meterConfiguration(value: unknown, label: string): Omit<MeterConfigurat
   const planId = string(response.plan_id, label)!;
   if (!SERVER_ID.test(planId) || !SHA256.test(string(response.source_sha256, label)!)) throw new Error(`${label} response is invalid`);
   const planTopology = topology(response.topology, label);
+  const { voltageReferences, updateInterval, channels, configuration } = configurationFields(response, planTopology, label);
+  const capabilities = record(response.capabilities, label); exactKeys(capabilities, ["configuration_authoritative", "native_totals_readable", "native_totals_writable", "managed_automatic_totals", "managed_advanced_totals", "multi_reference", "semantic_source", "reason_codes"], label); for (const key of ["configuration_authoritative", "native_totals_readable", "native_totals_writable", "managed_automatic_totals", "managed_advanced_totals", "multi_reference"]) boolean(capabilities[key], label); enumeration(capabilities.semantic_source, new Set(["helper_managed", "legacy_inferred"]), label); array(capabilities.reason_codes, label, 8).forEach((reason) => string(reason, label));
+  const voltageTopology = record(response.voltage_topology, label); exactKeys(voltageTopology, ["references", "source"], label); enumeration(voltageTopology.source, new Set(["helper", "legacy"]), label); const topologyReferences = array(voltageTopology.references, label, 8).map((entry) => { const reference = array(entry, label, 2); if (reference.length !== 2) throw new Error(`${label} response is invalid`); const referenceId = id(reference[0], label); const groups = array(reference[1], label, 14).map((group) => id(group, label)); if (!groups.length) throw new Error(`${label} response is invalid`); return [referenceId, groups] as const; }); if (topologyReferences.length !== voltageReferences.length || !exactStrings(topologyReferences.map(([reference]) => reference), voltageReferences.map((reference) => reference.reference_id)) || !topologyReferences.every(([, groups], index) => exactStrings(groups, voltageReferences[index]!.group_keys))) throw new Error(`${label} response is invalid`);
+  const voltageCatalog = record(response.voltage_transformer_catalog, label); exactKeys(voltageCatalog, ["presets", "source_repository", "source_ref", "schema_version"], label); string(voltageCatalog.source_repository, label); if (!/^[0-9a-f]{40}$/.test(string(voltageCatalog.source_ref, label)! ) || integer(voltageCatalog.schema_version, label) !== 1) throw new Error(`${label} response is invalid`); const voltagePresets = array(voltageCatalog.presets, label, 64); if (!voltagePresets.length) throw new Error(`${label} response is invalid`); const voltageModelIds = new Set<string>(); voltagePresets.forEach((entry) => { const preset = record(entry, label); exactKeys(preset, ["model_id", "label", "primary_nominal_v", "secondary_nominal_v", "default_gain_voltage", "notes"], label); const model = id(preset.model_id, label); if (voltageModelIds.has(model)) throw new Error(`${label} response is invalid`); voltageModelIds.add(model); string(preset.label, label); if (number(preset.primary_nominal_v, label) <= 0 || number(preset.secondary_nominal_v, label) <= 0) throw new Error(`${label} response is invalid`); const gain = integer(preset.default_gain_voltage, label); if (gain < 1 || gain > 65535) throw new Error(`${label} response is invalid`); string(preset.notes, label); });
+  ctInventory({ plan_id: response.plan_id, source_sha256: response.source_sha256, channels: response.channels, catalog: response.catalog }, label);
+  const ctCatalog = record(response.ct_catalog, label); exactKeys(ctCatalog, ["presets", "source_repository", "source_ref", "schema_version"], label);
+  ctInventory({ plan_id: response.plan_id, source_sha256: response.source_sha256, channels: response.channels, catalog: response.ct_catalog }, label);
+  array(response.warnings, label, 32).forEach((warning) => string(warning, label));
+  const impact = configurationImpact(response.configuration_impact, label, updateInterval);
+  const enabledChannels = channels.map((entry) => record(entry, label)).filter((entry) => entry.enabled);
+  const statusFields = array(configuration.status_fields, label, 7);
+  const textCount = enabledChannels.filter((entry) => statusFields[Math.floor((Number(entry.channel) - 1) / 6)]).length;
+  if (impact.enabled_channel_count !== enabledChannels.length || impact.text_entity_count !== textCount || Number(impact.energy_entity_count) > Number(impact.numeric_entity_count)) throw new Error(`${label} response is invalid`);
+  return value as Omit<MeterConfiguration, "total_details">;
+}
+
+export function validateDraftConfiguration(source: MeterConfiguration, configuration: unknown): MeterConfigurationRequest {
+  HelperApi.assertPublicPayload(configuration);
+  configurationFields({ configuration, totals: source.totals }, source.topology, "meter draft", true);
+  return configuration as MeterConfigurationRequest;
+}
+
+function configurationFields(response: PublicRecord, planTopology: MeterTopology, label: string, draft = false) {
   const configuration = record(response.configuration, label);
   exactKeys(configuration, ["meter", "channels", "default_totals", "automatic_totals", "aggregates", "power_quality", "status_fields", "multi_reference_preparation_acknowledged", "totals_change_intent"], label);
   const meter = record(configuration.meter, label);
@@ -437,7 +468,7 @@ function meterConfiguration(value: unknown, label: string): Omit<MeterConfigurat
     const groupKey = board === 0 ? `main_${group}` : `addon${board}_${group}`;
     const owner = voltageReferences.find((reference) => reference.group_keys.includes(groupKey))?.reference_id;
     if (integer(channel.channel, label) !== index + 1 || ![1, 2, 4, 8].includes(number(channel.reporting_multiplier, label)) || referenceId !== owner) throw new Error(`${label} response is invalid`);
-    const enabled = boolean(channel.enabled, label); string(channel.name, label); id(channel.model_id, label); const role = enumeration(channel.role, CIRCUIT_ROLES, label); if ((enabled && role === "unused") || (!enabled && role !== "unused")) throw new Error(`${label} response is invalid`); if (channel.custom_gain_ct !== null && (integer(channel.custom_gain_ct, label) < 1 || integer(channel.custom_gain_ct, label) > 65535)) throw new Error(`${label} response is invalid`); if (channel.custom_label !== null) string(channel.custom_label, label); boolean(channel.burden_output_acknowledged, label);
+    const enabled = boolean(channel.enabled, label); if (!draft || channel.name !== "") string(channel.name, label); id(channel.model_id, label); const role = enumeration(channel.role, CIRCUIT_ROLES, label); if ((enabled && role === "unused") || (!enabled && role !== "unused")) throw new Error(`${label} response is invalid`); if (channel.custom_gain_ct !== null && (integer(channel.custom_gain_ct, label) < 1 || integer(channel.custom_gain_ct, label) > 65535)) throw new Error(`${label} response is invalid`); if (channel.custom_label !== null) string(channel.custom_label, label); boolean(channel.burden_output_acknowledged, label);
   });
   const totals = totalsInventory(response.totals, label, planTopology.ct_count);
   const defaults = record(configuration.default_totals, label);
@@ -447,8 +478,8 @@ function meterConfiguration(value: unknown, label: string): Omit<MeterConfigurat
   boards.forEach((entry, index) => { const board = record(entry, label); exactKeys(board, ["board_index", "outputs"], label); if (integer(board.board_index, label) !== index) throw new Error(`${label} response is invalid`); totalOutputs(board.outputs, label); });
   const automatic = automaticSettings(configuration.automatic_totals, label);
   const candidates = array(totals.automatic_candidates, label, 4).map((entry) => record(entry, label));
-  if (automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
-  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count));
+  if (!draft && automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
+  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count, draft));
   const aggregateIds = new Set(aggregates.map((entry) => entry.aggregate_id));
   if (aggregateIds.size !== aggregates.length) throw new Error(`${label} response is invalid`);
   const knownAggregates = new Set([...aggregateIds, ...candidates.map((entry) => entry.aggregate_id)]);
@@ -456,7 +487,7 @@ function meterConfiguration(value: unknown, label: string): Omit<MeterConfigurat
   for (const aggregate of aggregates) for (const source of array(aggregate.sources, label, 82).map((entry) => record(entry, label))) {
     if (source.kind === "channel" && !boolean(record(channels[Number(source.channel) - 1], label).enabled, label)
       || source.kind === "native_total" && !nativeIds.has(source.source_id)
-      || source.kind === "aggregate" && !knownAggregates.has(source.aggregate_id)) throw new Error(`${label} response is invalid`);
+      || !draft && source.kind === "aggregate" && !knownAggregates.has(source.aggregate_id)) throw new Error(`${label} response is invalid`);
   }
   const intent = record(configuration.totals_change_intent, label);
   exactKeys(intent, ["adopt_managed_totals", "legacy_parent_decisions"], label); boolean(intent.adopt_managed_totals, label);
@@ -464,19 +495,7 @@ function meterConfiguration(value: unknown, label: string): Omit<MeterConfigurat
   array(intent.legacy_parent_decisions, label, 32).forEach((entry) => { const decision = record(entry, label); exactKeys(decision, ["child_id", "proposed_parent_id", "accepted"], label); const child = id(decision.child_id, label); id(decision.proposed_parent_id, label); boolean(decision.accepted, label); if (reviewed.has(child)) throw new Error(`${label} response is invalid`); reviewed.add(child); });
   packageOptions(configuration, label, planTopology.board_count);
   boolean(configuration.multi_reference_preparation_acknowledged, label);
-  const capabilities = record(response.capabilities, label); exactKeys(capabilities, ["configuration_authoritative", "native_totals_readable", "native_totals_writable", "managed_automatic_totals", "managed_advanced_totals", "multi_reference", "semantic_source", "reason_codes"], label); for (const key of ["configuration_authoritative", "native_totals_readable", "native_totals_writable", "managed_automatic_totals", "managed_advanced_totals", "multi_reference"]) boolean(capabilities[key], label); enumeration(capabilities.semantic_source, new Set(["helper_managed", "legacy_inferred"]), label); array(capabilities.reason_codes, label, 8).forEach((reason) => string(reason, label));
-  const voltageTopology = record(response.voltage_topology, label); exactKeys(voltageTopology, ["references", "source"], label); enumeration(voltageTopology.source, new Set(["helper", "legacy"]), label); const topologyReferences = array(voltageTopology.references, label, 8).map((entry) => { const reference = array(entry, label, 2); if (reference.length !== 2) throw new Error(`${label} response is invalid`); const referenceId = id(reference[0], label); const groups = array(reference[1], label, 14).map((group) => id(group, label)); if (!groups.length) throw new Error(`${label} response is invalid`); return [referenceId, groups] as const; }); if (topologyReferences.length !== voltageReferences.length || !exactStrings(topologyReferences.map(([reference]) => reference), voltageReferences.map((reference) => reference.reference_id)) || !topologyReferences.every(([, groups], index) => exactStrings(groups, voltageReferences[index]!.group_keys))) throw new Error(`${label} response is invalid`);
-  const voltageCatalog = record(response.voltage_transformer_catalog, label); exactKeys(voltageCatalog, ["presets", "source_repository", "source_ref", "schema_version"], label); string(voltageCatalog.source_repository, label); if (!/^[0-9a-f]{40}$/.test(string(voltageCatalog.source_ref, label)! ) || integer(voltageCatalog.schema_version, label) !== 1) throw new Error(`${label} response is invalid`); const voltagePresets = array(voltageCatalog.presets, label, 64); if (!voltagePresets.length) throw new Error(`${label} response is invalid`); const voltageModelIds = new Set<string>(); voltagePresets.forEach((entry) => { const preset = record(entry, label); exactKeys(preset, ["model_id", "label", "primary_nominal_v", "secondary_nominal_v", "default_gain_voltage", "notes"], label); const model = id(preset.model_id, label); if (voltageModelIds.has(model)) throw new Error(`${label} response is invalid`); voltageModelIds.add(model); string(preset.label, label); if (number(preset.primary_nominal_v, label) <= 0 || number(preset.secondary_nominal_v, label) <= 0) throw new Error(`${label} response is invalid`); const gain = integer(preset.default_gain_voltage, label); if (gain < 1 || gain > 65535) throw new Error(`${label} response is invalid`); string(preset.notes, label); });
-  ctInventory({ plan_id: response.plan_id, source_sha256: response.source_sha256, channels: response.channels, catalog: response.catalog }, label);
-  const ctCatalog = record(response.ct_catalog, label); exactKeys(ctCatalog, ["presets", "source_repository", "source_ref", "schema_version"], label);
-  ctInventory({ plan_id: response.plan_id, source_sha256: response.source_sha256, channels: response.channels, catalog: response.ct_catalog }, label);
-  array(response.warnings, label, 32).forEach((warning) => string(warning, label));
-  const impact = configurationImpact(response.configuration_impact, label, updateInterval);
-  const enabledChannels = channels.map((entry) => record(entry, label)).filter((entry) => entry.enabled);
-  const statusFields = array(configuration.status_fields, label, 7);
-  const textCount = enabledChannels.filter((entry) => statusFields[Math.floor((Number(entry.channel) - 1) / 6)]).length;
-  if (impact.enabled_channel_count !== enabledChannels.length || impact.text_entity_count !== textCount || Number(impact.energy_entity_count) > Number(impact.numeric_entity_count)) throw new Error(`${label} response is invalid`);
-  return value as Omit<MeterConfiguration, "total_details">;
+  return { voltageReferences, updateInterval, channels, configuration };
 }
 
 function packageOptions(value: unknown, label: string, boardCount: number): BoardPackageOptions {
@@ -960,6 +979,120 @@ function activeWork(value: unknown, label: string, expected: MeterTopology): Act
   return value as ActiveWork;
 }
 
+export interface MeterOverview {
+  device_id: string;
+  connected: boolean;
+  connection_generation: number;
+  firmware_version: string | null;
+  configuration_filename: string | null;
+  last_verified_calibration_at: string | null;
+  ha_labels: ChannelName[];
+}
+interface ChannelName { channel: number; name: string | null }
+export interface LabelRequest {
+  device_id: string;
+  source_sha256: string;
+  plan_id: string;
+  changes: LabelChange[];
+  replace_custom_names: boolean;
+}
+interface LabelTarget {
+  channel: number;
+  entity_id: string;
+  metric: string;
+  old_name: string;
+  new_name: string;
+  custom_name: boolean;
+}
+export interface LabelPreview {
+  preview_id: string;
+  changes: LabelTarget[];
+  skipped: Array<{ channel: number; metric: string; reason: "unproven_identity" | "custom_name_preserved" | "unchanged" }>;
+  channel_names: ChannelName[];
+}
+export type LabelResult = LabelTarget & { state: "updated" | "failed"; reason: "registry_update_failed" | null };
+
+function channelNumber(value: unknown): number {
+  const ct = integer(value, "channel");
+  if (ct < 1 || ct > 42) throw new Error("Invalid CT");
+  return ct;
+}
+
+function channelNames(value: unknown): void {
+  const seen = new Set<number>();
+  for (const item of array(value, "channel names", 42)) {
+    const name = record(item, "channel name");
+    exactKeys(name, ["channel", "name"], "channel name");
+    const ct = channelNumber(name.channel);
+    if (seen.has(ct)) throw new Error("Duplicate CT");
+    seen.add(ct);
+    string(name.name, "name", true);
+  }
+}
+
+function overview(value: unknown, deviceId: string): MeterOverview {
+  const item = record(value, "meter overview");
+  exactKeys(item, ["device_id", "connected", "connection_generation", "firmware_version",
+    "configuration_filename", "last_verified_calibration_at", "ha_labels"], "meter overview");
+  if (item.device_id !== deviceId || integer(item.connection_generation, "generation") < 0) throw new Error("Wrong device");
+  boolean(item.connected, "connected");
+  string(item.firmware_version, "firmware", true);
+  string(item.configuration_filename, "filename", true);
+  const date = string(item.last_verified_calibration_at, "verified", true);
+  if (date && !Number.isFinite(Date.parse(date))) throw new Error("Invalid verification date");
+  channelNames(item.ha_labels);
+  return value as MeterOverview;
+}
+
+const targetKeys = ["channel", "metric", "entity_id", "old_name", "new_name", "custom_name"] as const;
+function labelPreview(value: unknown, request: LabelRequest): LabelPreview {
+  const item = record(value, "label preview");
+  exactKeys(item, ["preview_id", "changes", "skipped", "channel_names"], "label preview");
+  if (!/^[0-9a-f]{32}$/.test(id(item.preview_id, "preview"))) throw new Error("Invalid preview id");
+  channelNames(item.channel_names);
+  const ids = new Set<string>();
+  for (const key of ["changes", "skipped"]) {
+    for (const raw of array(item[key], key, 420)) {
+      const row = record(raw, key);
+      const ct = channelNumber(row.channel);
+      const requested = request.changes.find(change => change.channel === ct);
+      if (!requested) throw new Error("Unexpected channel");
+      string(row.metric, "metric");
+      if (key === "skipped") {
+        exactKeys(row, ["channel", "metric", "reason"], key);
+        enumeration(row.reason, new Set(["custom_name_preserved", "unproven_identity", "unchanged"]), "skip reason");
+        continue;
+      }
+      exactKeys(row, targetKeys, key);
+      const entity = string(row.entity_id, "entity")!;
+      string(row.old_name, "old name");
+      if (!entity.startsWith("sensor.") || ids.has(entity)
+        || !string(row.new_name, "new name")!.startsWith(requested.name + " ")
+        || boolean(row.custom_name, "custom") && !request.replace_custom_names) throw new Error("Unexpected rename");
+      ids.add(entity);
+    }
+  }
+  return value as LabelPreview;
+}
+
+function labelResults(value: unknown, preview: LabelPreview): LabelResult[] {
+  const item = record(value, "label results");
+  exactKeys(item, ["mode", "results", "partial_failure"], "label results");
+  const results = array(item.results, "results", 420);
+  if (item.mode !== "home_assistant_labels" || results.length !== preview.changes.length) throw new Error("Missing rename result");
+  let partial = false;
+  results.forEach((raw, index) => {
+    const row = record(raw, "result");
+    exactKeys(row, [...targetKeys, "state", "reason"], "result");
+    if (targetKeys.some(key => row[key] !== preview.changes[index]![key])) throw new Error("Unexpected rename result");
+    enumeration(row.state, new Set(["updated", "failed"]), "rename state");
+    if (row.reason !== (row.state === "failed" ? "registry_update_failed" : null)) throw new Error("Unexpected rename status");
+    partial ||= row.state === "failed";
+  });
+  if (partial !== item.partial_failure) throw new Error("Inconsistent rename status");
+  return results as LabelResult[];
+}
+
 export class HelperApi {
   public constructor(
     private readonly hass: HomeAssistant,
@@ -973,6 +1106,7 @@ export class HelperApi {
     field = "",
     allowChangeKey = false,
     activeWork = false,
+    groupedLabels = false,
   ): void {
     if (depth > 8) throw new Error("payload nesting is too deep");
     if (Array.isArray(value)) {
@@ -1004,7 +1138,10 @@ export class HelperApi {
       if (key.toLowerCase() !== "raw_gain_ct" && PRIVATE_FIELD.test(key)) {
         throw new Error(`private field ${key} refused`);
       }
-      if (transactionStatus && key === "changes" && Array.isArray(item)) {
+      if (groupedLabels && depth === 0 && ["changes", "skipped", "results"].includes(key) && Array.isArray(item)) {
+        if (item.length > 420) throw new Error("Too many label targets");
+        for (const target of item) this.assertPublicPayload(target, false, depth + 2);
+      } else if (transactionStatus && key === "changes" && Array.isArray(item)) {
         if (item.length > 100) throw new Error("unsafe collection changes refused");
         for (const change of item) this.assertPublicPayload(change, false, depth + 2, "", true);
       } else {
@@ -1031,6 +1168,7 @@ export class HelperApi {
       "",
       false,
       ["get_active_work", "preview_offset_preparation", "preview_offset_finalization"].includes(operation),
+      operation === "preview_ha_labels" || operation === "set_ha_labels" && "preview_id" in data,
     );
     return validator(result);
   }
@@ -1142,6 +1280,18 @@ export class HelperApi {
     this.call("preview_total_graph", (value) => totalGraphPreview(value, "preview_total_graph", planId, sourceSha256, configuration), {
       device_id: deviceId, plan_id: planId, source_sha256: sourceSha256, configuration,
     });
+  public getMeterOverview = (deviceId: string) =>
+    this.call("get_meter_overview", value => overview(value, deviceId), { device_id: deviceId });
+
+  public subscribeMeterReadings = (deviceId: string, callback: (readings: MeterReadings) => void) =>
+    this.subscribe("subscribe_meter_readings", { device_id: deviceId }, parseMeterReadings, callback);
+
+  public previewHaLabels = (request: LabelRequest) =>
+    this.call("preview_ha_labels", value => labelPreview(value, request), { ...request });
+
+  public applyHaLabels = (request: LabelRequest, preview: LabelPreview) =>
+    this.call("set_ha_labels", value => labelResults(value, preview), { ...request, preview_id: preview.preview_id });
+
   public setHaLabels = (deviceId: string, planId: string, sourceSha256: string, changes: Array<{ channel: number; name: string }>) =>
     this.call("set_ha_labels", (value) => value as LabelUpdateResult, {
       device_id: deviceId, plan_id: planId, source_sha256: sourceSha256, changes,

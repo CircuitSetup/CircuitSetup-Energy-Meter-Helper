@@ -31,37 +31,75 @@ for the migration details.
 
 ## Guided meter setup
 
-The guided workflow has five phases: **Choose meter**, **Configure meter**,
-**Review and install**, **Calibrate (optional)**, and **Done**.
+For a **new meter**, use the USB installation controls, discover or import
+the meter, and configure its electrical settings and CTs. Review the changes
+before installing. Calibration is optional.
 
-- **New meter:** use the existing USB installation controls, then discover/import
-  the meter. Set its electrical settings and CTs, review the changes, and continue
-  through the explicit installation stages. Calibration is optional afterward.
-- **Helper-managed meter:** open its saved setup directly or resume unfinished
-  configuration or calibration work.
-- **Existing external source:** explicitly choose **Edit setup** or **Calibrate**.
-  Editing requires an editable ESPHome Device Builder source; the helper preserves
-  YAML it does not own. **Continue to calibration with saved settings** uses the
-  installed CT multipliers and leaves draft circuit changes available for review.
-- **No editable source:** use calibration only. Continuing without Device Builder
-  retains an existing meter binding.
+For an **existing meter**, Helper opens unfinished work first. Otherwise the
+meter home shows connection status, firmware, configuration file and the last
+verified calibration when known. Choose a task or switch meters. If the meter
+is offline, reconnect it and use **Retry connection**.
 
-Configuration authority and calibration authority are separate. Configuration is
-authoritative only when the helper can read and safely update the ESPHome source.
-Calibration can be authoritative in the meter's flash even when configuration
-cannot be edited.
+- **Edit circuits** shows six CTs per board. Search by name or CT number, open
+  the connector map, or select several CTs across boards to change their use,
+  role or model together. Review the selection before applying it. Use **Undo**
+  for one channel or **Discard all edits** to start over. A **Fix CT** button
+  takes you to the field blocking review, even on another board.
+- **Configure meter** opens the electrical profile and reporting settings.
+  For an externally managed file, review the existing configuration before
+  choosing to edit it. Helper preserves YAML it does not own.
+- **Manage totals** is optional. Review default outputs and suggested totals
+  or start a new total by purpose. Check the formula and overlapping sources.
+  Hidden power and current measurements can still supply other totals.
+  Removing a kWh sensor can affect the Energy dashboard and future statistics.
+- **Live readings** shows current and power where the meter exposes them.
+  To identify a circuit, keep loads steady for three fresh samples, capture
+  a baseline, switch an appliance on or off, and compare the changes.
+  Other loads can change at the same time. Confirm the CT yourself. Selecting
+  two CTs adds L1 and L2 names to the meter draft. Nothing is installed.
+  If readings stop, Helper retries the connection up to three times. Select
+  **Retry connection** to try immediately. Capture a new baseline after reconnecting.
+- **Calibrate** uses saved meter settings. Without an editable ESPHome Device
+  Builder file, readings and calibration remain available. Editing circuits,
+  measurement packages and totals requires an editable configuration.
 
-The configuration footer follows the work being reviewed: **Review configuration
-changes**, **Save Home Assistant names**, or **Continue to calibration**. Review,
-write, validation, and installation remain explicit stages.
+### Choosing where to save names
 
-Choose **Calibrate voltage and current** to retain current offsets, or open
+**Home Assistant names only** keeps a separate draft. Review each eligible
+sensor and entity ID, then select **Save Home Assistant names**. Helper keeps
+existing custom names unless you explicitly include them in a new review.
+Only verified individual CT sensors are eligible, including energy sensors
+when their source can be confirmed. If a name in Device Builder conflicts
+with the channel reported by the meter, Helper skips the affected sensors.
+Display-name edits leave entity IDs,
+history and firmware unchanged. If some edits fail, review the remaining names
+before retrying.
+
+**Meter configuration** changes the ESPHome source. Choose **Review
+configuration changes**, check the changes by board and their Home Assistant
+impact, then **Save and validate configuration**, **Build firmware**, and
+**Install on meter**. Wait for verification. When the file is unchanged, Helper
+can save its settings without an upload.
+
+Drafts are scoped to the signed-in user, Helper entry, meter and browser tab.
+Reloading the same tab can restore them when session storage is available.
+You can resume a partially configured total. Finish choosing its sources before review.
+Closing the tab can lose unsaved edits. If the source changes, review the
+previous draft before discarding it and reapplying the edits you still want.
+Confirmations must be made again. **Continue to calibration with saved
+settings** leaves circuit edits unapplied and uses the installed CT multipliers.
+
+### Calibration
+
+Choose **Calibrate voltage and current** to retain existing offsets, or open
 **Advanced calibration** and choose **Include offset calibration** to calibrate
-offsets, voltage, then current. Review the choice and select **Continue to
-calibration**; selecting an option alone does not start calibration.
+offsets, voltage, then current. Select **Continue to calibration** to start.
 Skipping or partially completing offsets keeps the remaining gain calibration
-available. The Helper checks fresh readings before writing gains. If a gain run
-needs recovery, reopening the panel returns to the affected calibration step.
+available. Compare live readings to a trusted reference, then run the stability
+check. A predicted value is an estimate. The measured result requires a fresh
+sample after the run. The Helper checks stability before writing gains and
+verifies saved calibration after restart. If a gain run needs recovery,
+reopening the panel returns to the affected calibration step.
 
 After calibration, choose **Keep calibration on meter** for meter-flash
 persistence, or **Save to ESPHome and install** to persist it in the configuration.

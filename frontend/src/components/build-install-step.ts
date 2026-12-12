@@ -2,6 +2,7 @@ import { html, type TemplateResult } from "lit";
 import type { ConfigurationImpact, MeterConfiguration, MeterConfigurationRequest, TotalGraphPreview, TransactionStatus } from "../types";
 import type { TransactionPurpose } from "../workflow-model";
 import { configReview } from "./config-review-step";
+import { reviewChanges } from "./review-changes";
 import { totalsMigrationReview } from "./totals-migration-review";
 
 export function canLeaveTransaction(status: TransactionStatus | null, edit = false): boolean {
@@ -19,6 +20,7 @@ export interface BuildInstallData {
   purpose: Exclude<TransactionPurpose, null>;
   status: TransactionStatus | null;
   configuration?: MeterConfigurationRequest | null;
+  sourceMeter?: MeterConfiguration | null;
   impact?: ConfigurationImpact | null;
   reviewBackBusy?: boolean;
   correctionPending?: boolean;
@@ -50,6 +52,10 @@ export function buildInstallStep(data: BuildInstallData, actions: BuildInstallAc
     ? { heading: "Save verified calibration", apply: "Write verified gains to ESPHome", compile: "Build firmware", install: "Install calibrated firmware" }
     : { heading: purpose === "offset_preparation" ? "Install offset preparation" : purpose === "offset_finalization" ? "Install captured offsets" : legacyMigration ? "Install reviewed helper configuration" : "Install meter configuration", apply: "Save and validate configuration", compile: "Build firmware", install: "Install on meter" };
   const state = status.state;
+  const semantic = status.purpose === "install_configuration" && data.sourceMeter && meterInventory
+    && data.sourceMeter.source_sha256 === status.source_sha256 && meterInventory.source_sha256 === status.source_sha256
+    && data.sourceMeter.plan_id === meterInventory.plan_id && configuration === meterInventory.configuration
+    && !correctionPending ? reviewChanges(data.sourceMeter, meterInventory) : null;
   const unchanged = purpose === "install_configuration" && status.redacted_diff === ""
     && ["previewed", "verified", "failed"].includes(state)
     && !status.progress.includes("ota_attempted") && !status.progress.includes("firmware_compiled");
@@ -82,8 +88,13 @@ export function buildInstallStep(data: BuildInstallData, actions: BuildInstallAc
       ${purpose === "offset_preparation" ? html`<p>Installs a reviewed zero baseline for unfinished chips only. It does not calibrate. Return to the same board and stage, repeat physical preparation, then check readiness before Run.</p>` : ""}
       ${purpose === "offset_finalization" ? html`<p>Installs captured signed offsets, including zeros, with native restore disabled. Confirm configuration selection after install. This is not register readback and does not clear gain calibration.</p>` : ""}
       ${unchanged ? html`<p class="info-band" role="status">Configuration file is unchanged. Confirm to save Helper settings and continue. No firmware build or upload is needed.</p>` : ""}
-      <p class="info-band" role="status">${unchanged ? "Save Helper settings" : state === "previewed" ? "Changes have not been saved. Review → save and check → build → install" : state === "validated" ? "Saved to ESPHome; not installed on the meter. Build firmware next." : state === "install_confirmation_required" ? "Firmware is ready to install." : state === "verified" ? "Changes are active on the meter." : state.replaceAll("_", " ")}</p>
-      ${configReview(status, configuration, impact, meterInventory?.totals, unchanged)}
+      ${!unchanged ? html`<ol class="install-stages" aria-label="Installation stages">
+        ${["Review", "Save and validate", "Build firmware", "Install on meter", "Verify"].map((stage, index) =>
+          html`<li aria-current=${index === (waitingForStartup || state === "verified" ? 4 : state === "install_confirmation_required" ? 3 :
+            state === "validated" ? 2 : pendingAction === "apply" ? 1 : 0) ? "step" : "false"}>${stage}</li>`)}
+      </ol>` : ""}
+      <p class="info-band" role="status">${unchanged ? "Save Helper settings" : state === "previewed" ? "Review the changes before saving." : state === "validated" ? "Saved to ESPHome; not installed on the meter. Build firmware next." : state === "install_confirmation_required" ? "Firmware is ready to install." : state === "verified" ? "Changes are active on the meter." : state.replaceAll("_", " ")}</p>
+      ${configReview(status, configuration, impact, meterInventory?.totals, unchanged, semantic)}
       ${meterInventory ? totalsMigrationReview(meterInventory, () => undefined, totalPreview, impact !== null, true) : ""}
       ${state === "failed" || retryableInstall ? html`
         <div class="recovery-panel" role="status">
@@ -116,13 +127,7 @@ export function buildInstallStep(data: BuildInstallData, actions: BuildInstallAc
         <span>Meter rebooting; waiting for startup verification.</span>
         <progress max="100" aria-label="Waiting for meter startup"></progress>
       </div>` : ""}
-      ${unchanged ? html`<div class="confirmation-actions">
-        ${state === "previewed" ? html`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Confirming…" : "Confirm unchanged configuration"}</button>` : ""}
-      </div>` : html`<div class="confirmation-actions">
-        ${state === "previewed" ? html`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Applying…" : labels.apply}</button>` : ""}
-        ${state === "validated" ? html`<button class="primary" @click=${compile} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "compile" ? "Compiling…" : labels.compile}</button>` : ""}
-        ${state === "install_confirmation_required" || retryClear ? html`<button class="primary" @click=${install} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "install" ? retryableInstall && !retryUpload ? "Checking…" : "Installing…" : retryClear ? "Retry clearing saved flash values" : retryUpload && state === "install_confirmation_required" ? "Retry installation" : persistenceFailure && deviceVerified ? "Finish saving Helper data" : retryableInstall ? "Retry verification" : labels.install}</button>` : ""}
-      </div>`}
+
       ${status?.validation_detail ? html`<dl class="status-list evidence-list">
         <div><dt>Validation code</dt><dd>${status.validation_detail.code ?? "unavailable"}</dd></div>
         <div><dt>Errors</dt><dd>${status.validation_detail.error_record_count} records (${status.validation_detail.reported_error_count === null ? "unreported" : `${status.validation_detail.reported_error_count} reported`})</dd></div>
@@ -136,6 +141,13 @@ export function buildInstallStep(data: BuildInstallData, actions: BuildInstallAc
       </div>` : ""}
       <footer class="action-footer">
         <button class="secondary" @click=${back} ?disabled=${busy || reviewBackBusy || !canLeaveTransaction(status, true)} aria-describedby=${!canLeaveTransaction(status, true) ? "transaction-back-reason" : ""}>${reviewBackBusy ? "Loading…" : "Back"}</button>
+      ${unchanged ? html`<div class="confirmation-actions">
+        ${state === "previewed" ? html`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Confirming…" : "Confirm unchanged configuration"}</button>` : ""}
+      </div>` : html`<div class="confirmation-actions">
+        ${state === "previewed" ? html`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Applying…" : labels.apply}</button>` : ""}
+        ${state === "validated" ? html`<button class="primary" @click=${compile} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "compile" ? "Compiling…" : labels.compile}</button>` : ""}
+        ${state === "install_confirmation_required" || retryClear ? html`<button class="primary" @click=${install} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "install" ? retryableInstall && !retryUpload ? "Checking…" : "Installing…" : retryClear ? "Retry clearing saved flash values" : retryUpload && state === "install_confirmation_required" ? "Retry installation" : persistenceFailure && deviceVerified ? "Finish saving Helper data" : retryableInstall ? "Retry verification" : labels.install}</button>` : ""}
+      </div>`}
         ${state === "verified" && !retryClear ? html`<button class="primary" data-action="continue" @click=${continueFlow} ?disabled=${busy || reviewBackBusy || correctionPending}>Continue</button>` : ""}
       </footer>
       ${!canLeaveTransaction(status, true) ? html`<p id="transaction-back-reason" class="field-help">${backBlockedReason}</p>` : ""}

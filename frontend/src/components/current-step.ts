@@ -1,3 +1,4 @@
+import { visualCalibration, type CalibrationVisualContext } from "./calibration-visual";
 import { html, type TemplateResult } from "lit";
 import type { CalibrationResult, CtInventory, MeterTopology, SessionStatus, StabilityResult } from "../types";
 import { calibrationEvidence, calibrationProgress, calibrationSourceEvidence, stabilityEvidence } from "./measurement-evidence";
@@ -22,6 +23,7 @@ export function currentStep(
   cancel: () => void,
   busy = false,
   calibrationAvailable = true,
+  visual?: CalibrationVisualContext,
 ): TemplateResult {
   const ctCount = topology?.ct_count ?? inventory?.channels.length ?? 6;
   const board = Math.floor((channel - 1) / 6);
@@ -53,6 +55,7 @@ export function currentStep(
       </div>
       <h2>Calibrate CT${first}–CT${first + 2}</h2>
       <p>Leave blank to keep existing gains. Select references only for channels to calibrate.</p>
+      ${visualCalibration(visual)}
       ${calibrationSourceEvidence(session, sourceIds, "Current", completedInstanceIds)}
       <div class="reference-block">
         ${channels.map((value) => html`<label>CT${value} · ${inventory?.channels.find((item) => item.channel === value)?.name ?? "Unnamed circuit"} reference (A)

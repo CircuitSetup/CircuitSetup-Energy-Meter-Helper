@@ -12,6 +12,7 @@ const socketUrl = fixture.has("fixture")
   : `ws://${location.host}/api/websocket`;
 
 class HomeAssistantWebSocket implements HomeAssistant {
+  public readonly user = { id: fixture.get("user") ?? "fixture-user" };
   private readonly socket = new WebSocket(socketUrl);
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   private readonly subscriptions = new Map<number, (value: unknown) => void>();

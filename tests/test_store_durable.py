@@ -41,6 +41,23 @@ def test_verified_save_requires_the_exact_disk_envelope(
         async def failed_write(_data: dict[str, Any]) -> None:
             raise WriteError("disk full")
 
+        # Newer Core propagates WriteError from async_save. Older Core logs it.
+        # Neither an explicit failure nor a silent no-op is a durable receipt.
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "async_save", failed_write)
+            with pytest.raises(OSError, match="durable") as failure:
+                await backend.async_save_verified(revoked)
+            assert isinstance(failure.value.__cause__, WriteError)
+        assert load_json(backend.path) == original
+
+        async def swallowed_write(_data: dict[str, Any]) -> None:
+            pass
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "async_save", swallowed_write)
+            with pytest.raises(OSError, match="durable"):
+                await backend.async_save_verified(revoked)
+
         with monkeypatch.context() as patch:
             patch.setattr(backend, "_async_write_data", failed_write)
             with pytest.raises(OSError, match="durable"):

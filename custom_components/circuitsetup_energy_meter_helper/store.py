@@ -7,12 +7,14 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from typing import Any, cast
 
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
 from homeassistant.util.json import load_json
 
 from .ct_catalog import REPORTING_MULTIPLIERS
@@ -297,7 +299,10 @@ class _HelperStorage(Store[dict[str, Any]]):
         """Require disk evidence because Home Assistant logs some save failures."""
         if self.hass.state is CoreState.stopping:
             raise OSError("durable storage write is unavailable during shutdown")
-        await self.async_save(data)
+        try:
+            await self.async_save(data)
+        except WriteError as error:
+            raise OSError("durable storage write failed") from error
         persisted = await self.hass.async_add_executor_job(load_json, self.path)
         if persisted != {
             "version": self.version,
@@ -1828,6 +1833,7 @@ class HelperStore:
             data = await self.async_load()
             meter = data.setdefault("meters", {}).setdefault(record.mac, {})
             meter["interrupted_session"] = None
+            meter["last_verified_calibration_at"] = datetime.now(UTC).isoformat()
             meter["verified_calibration"] = _serialize_verified_calibration(record)
             await self._store.async_save_verified(data)
 

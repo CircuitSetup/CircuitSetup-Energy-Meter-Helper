@@ -498,6 +498,55 @@ i$2._$litElement$ = true, i$2["finalized"] = true, s$2.litElementHydrateSupport?
 const o$1 = s$2.litElementPolyfillSupport;
 o$1?.({ LitElement: i$2 });
 (s$2.litElementVersions ??= []).push("4.2.2");
+const object = (v2) => typeof v2 === "object" && v2 !== null && !Array.isArray(v2);
+function parseMeterReadings(value) {
+  const fail2 = () => {
+    throw new Error("Invalid live meter readings");
+  };
+  if (!object(value) || typeof value.device_id !== "string" || typeof value.connected !== "boolean" || !Number.isInteger(value.connection_generation) || Number(value.connection_generation) < 0 || !Array.isArray(value.channels) || !Array.isArray(value.voltage_references))
+    return fail2();
+  const measurement = (v2) => {
+    if (v2 === null) return null;
+    if (!object(v2) || typeof v2.value !== "number" || !Number.isFinite(v2.value) || typeof v2.unit !== "string" || typeof v2.stale !== "boolean" || typeof v2.age_seconds !== "number" || !Number.isFinite(v2.age_seconds) || v2.age_seconds < 0 || !Number.isInteger(v2.connection_generation) || Number(v2.connection_generation) < 0 || typeof v2.sample_id !== "string" || !v2.sample_id)
+      return fail2();
+    return v2;
+  };
+  const channels = value.channels.map((c2) => {
+    if (!object(c2) || !Number.isInteger(c2.channel) || Number(c2.channel) < 1 || Number(c2.channel) > 42)
+      return fail2();
+    return {
+      channel: Number(c2.channel),
+      watts: measurement(c2.watts),
+      amps: measurement(c2.amps)
+    };
+  });
+  if (new Set(channels.map((c2) => c2.channel)).size !== channels.length || channels.some(
+    (c2) => c2.watts && c2.watts.unit !== "W" || c2.amps && c2.amps.unit !== "A"
+  ))
+    return fail2();
+  const voltage_references = value.voltage_references.map((v2) => {
+    if (!object(v2) || typeof v2.reference_id !== "string" || v2.label !== void 0 && typeof v2.label !== "string" || v2.group_key !== void 0 && typeof v2.group_key !== "string" || v2.phase !== void 0 && v2.phase !== "A")
+      return fail2();
+    return {
+      reference_id: v2.reference_id,
+      ...v2.label === void 0 ? {} : { label: v2.label },
+      ...v2.group_key === void 0 ? {} : { group_key: v2.group_key },
+      ...v2.phase === void 0 ? {} : { phase: v2.phase },
+      volts: measurement(v2.volts)
+    };
+  });
+  if (new Set(voltage_references.map((v2) => v2.reference_id)).size !== voltage_references.length || voltage_references.some(
+    (v2) => !v2.reference_id || v2.volts && v2.volts.unit !== "V"
+  ))
+    return fail2();
+  return {
+    device_id: value.device_id,
+    connected: value.connected,
+    connection_generation: Number(value.connection_generation),
+    channels,
+    voltage_references
+  };
+}
 const PREFIX = "circuitsetup_energy_meter_helper/";
 const PRIVATE_FIELD = /(?:^|_)(?:api_?key|contents?|credentials?|encryption(?:_key)?|logs?|noise_?psk|output_tail|password|prior(?:_content)?|proposed_content|raw(?:_logs?)?|secrets?|ssid|tokens?|yaml)(?:$|_)/i;
 const SECRET_VALUE = /(?:api[_ -]?key|password|secret|ssid|token)\s*[:=]/i;
@@ -743,7 +792,7 @@ function leafChannels(value, label, count = 42) {
   if (new Set(channels).size !== channels.length || channels.some((entry) => entry < 1 || entry > count)) throw new Error(`${label} response is invalid`);
   return channels;
 }
-function totalSources(value, label, count = 42) {
+function totalSources(value, label, count = 42, draft = false) {
   const sources = array(value, label, 82).map((entry) => {
     const item = record(entry, label);
     if (item.kind === "channel") {
@@ -758,19 +807,22 @@ function totalSources(value, label, count = 42) {
     } else throw new Error(`${label} response is invalid`);
     return item;
   });
-  if (!sources.length || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
+  if (!draft && !sources.length || new Set(sources.map((item) => `${String(item.kind)}:${String(item.channel ?? item.source_id ?? item.aggregate_id)}`)).size !== sources.length) throw new Error(`${label} response is invalid`);
   return sources;
 }
-function advancedTotal(value, label, count = 42) {
+function advancedTotal(value, label, count = 42, draft = false) {
   const item = record(value, label);
   exactKeys(item, ["aggregate_id", "name", "role", "sources", "measurement_method", "energy_mode", "outputs", "origin"], label);
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id(item.aggregate_id, label))) throw new Error(`${label} response is invalid`);
-  string(item.name, label);
+  if (!draft || item.name !== "") string(item.name, label);
   enumeration(item.role, CIRCUIT_ROLES, label);
-  const sources = totalSources(item.sources, label, count);
+  const sources = totalSources(item.sources, label, count, draft);
   const method = enumeration(item.measurement_method, MEASUREMENT_METHODS, label);
   const cardinality = method === "two_ct_sum" ? 2 : method === "direct" ? void 0 : 1;
-  if (cardinality !== void 0 && (sources.length !== cardinality || sources.some((source) => source.kind !== "channel"))) throw new Error(`${label} response is invalid`);
+  if (cardinality !== void 0) {
+    const wrongCount = draft ? sources.length > cardinality : sources.length !== cardinality;
+    if (wrongCount || sources.some((source) => source.kind !== "channel")) throw new Error(`${label} response is invalid`);
+  }
   const energy = enumeration(item.energy_mode, ENERGY_MODES, label);
   totalOutputs(item.outputs, label);
   if (energy === "none" && record(item.outputs, label).kwh) throw new Error(`${label} response is invalid`);
@@ -928,96 +980,7 @@ function meterConfiguration(value, label) {
   const planId = string(response.plan_id, label);
   if (!SERVER_ID.test(planId) || !SHA256.test(string(response.source_sha256, label))) throw new Error(`${label} response is invalid`);
   const planTopology = topology(response.topology, label);
-  const configuration = record(response.configuration, label);
-  exactKeys(configuration, ["meter", "channels", "default_totals", "automatic_totals", "aggregates", "power_quality", "status_fields", "multi_reference_preparation_acknowledged", "totals_change_intent"], label);
-  const meter = record(configuration.meter, label);
-  exactKeys(meter, ["friendly_name", "electrical_system", "line_frequency_hz", "update_interval_s", "voltage_layout", "voltage_references"], label);
-  string(meter.friendly_name, label);
-  enumeration(meter.electrical_system, ELECTRICAL_SYSTEMS, label);
-  const lineFrequency = integer(meter.line_frequency_hz, label);
-  if (lineFrequency !== 50 && lineFrequency !== 60) throw new Error(`${label} response is invalid`);
-  const updateInterval = integer(meter.update_interval_s, label);
-  if (!UPDATE_INTERVALS.has(updateInterval)) throw new Error(`${label} response is invalid`);
-  enumeration(meter.voltage_layout, VOLTAGE_LAYOUTS, label);
-  const voltageReferences = array(meter.voltage_references, label, 8).map((entry) => {
-    const reference = record(entry, label);
-    exactKeys(reference, ["reference_id", "label", "phase_label", "nominal_voltage_v", "transformer_model_id", "gain_voltage", "group_keys"], label);
-    const referenceId = id(reference.reference_id, label);
-    const referenceLabel = string(reference.label, label);
-    string(reference.phase_label, label);
-    const nominalVoltage = number(reference.nominal_voltage_v, label);
-    if (nominalVoltage < 1 || nominalVoltage > 600) throw new Error(`${label} response is invalid`);
-    id(reference.transformer_model_id, label);
-    const gain = integer(reference.gain_voltage, label);
-    if (gain < 1 || gain > 65535) throw new Error(`${label} response is invalid`);
-    const groupKeys2 = array(reference.group_keys, label, 14).map((key) => id(key, label));
-    if (!groupKeys2.length) throw new Error(`${label} response is invalid`);
-    return { reference_id: referenceId, label: referenceLabel, group_keys: groupKeys2 };
-  });
-  if (!voltageReferences.length || new Set(voltageReferences.map((reference) => reference.reference_id)).size !== voltageReferences.length) {
-    throw new Error(`${label} response is invalid`);
-  }
-  const expectedGroups = Array.from({ length: planTopology.board_count }, (_2, board) => board === 0 ? ["main_1", "main_2"] : [`addon${board}_1`, `addon${board}_2`]).flat();
-  const referenceGroups = voltageReferences.flatMap((reference) => reference.group_keys);
-  if (referenceGroups.length !== planTopology.group_count || new Set(referenceGroups).size !== referenceGroups.length || !exactStrings([...referenceGroups].sort(), [...expectedGroups].sort())) throw new Error(`${label} response is invalid`);
-  const channels = array(configuration.channels, label, 42);
-  if (channels.length !== planTopology.ct_count) throw new Error(`${label} response is invalid`);
-  channels.forEach((entry, index) => {
-    const channel = record(entry, label);
-    exactKeys(channel, ["channel", "enabled", "name", "model_id", "reporting_multiplier", "role", "voltage_reference_id", "custom_gain_ct", "custom_label", "burden_output_acknowledged"], label);
-    const referenceId = id(channel.voltage_reference_id, label);
-    const board = Math.floor(index / 6);
-    const group = Math.floor(index % 6 / 3) + 1;
-    const groupKey = board === 0 ? `main_${group}` : `addon${board}_${group}`;
-    const owner = voltageReferences.find((reference) => reference.group_keys.includes(groupKey))?.reference_id;
-    if (integer(channel.channel, label) !== index + 1 || ![1, 2, 4, 8].includes(number(channel.reporting_multiplier, label)) || referenceId !== owner) throw new Error(`${label} response is invalid`);
-    const enabled = boolean(channel.enabled, label);
-    string(channel.name, label);
-    id(channel.model_id, label);
-    const role = enumeration(channel.role, CIRCUIT_ROLES, label);
-    if (enabled && role === "unused" || !enabled && role !== "unused") throw new Error(`${label} response is invalid`);
-    if (channel.custom_gain_ct !== null && (integer(channel.custom_gain_ct, label) < 1 || integer(channel.custom_gain_ct, label) > 65535)) throw new Error(`${label} response is invalid`);
-    if (channel.custom_label !== null) string(channel.custom_label, label);
-    boolean(channel.burden_output_acknowledged, label);
-  });
-  const totals = totalsInventory(response.totals, label, planTopology.ct_count);
-  const defaults = record(configuration.default_totals, label);
-  exactKeys(defaults, ["overall", "boards"], label);
-  totalOutputs(defaults.overall, label);
-  const boards = array(defaults.boards, label, 7);
-  if (boards.length !== (planTopology.board_count === 1 ? 0 : planTopology.board_count)) throw new Error(`${label} response is invalid`);
-  boards.forEach((entry, index) => {
-    const board = record(entry, label);
-    exactKeys(board, ["board_index", "outputs"], label);
-    if (integer(board.board_index, label) !== index) throw new Error(`${label} response is invalid`);
-    totalOutputs(board.outputs, label);
-  });
-  const automatic = automaticSettings(configuration.automatic_totals, label);
-  const candidates = array(totals.automatic_candidates, label, 4).map((entry) => record(entry, label));
-  if (automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
-  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count));
-  const aggregateIds = new Set(aggregates.map((entry) => entry.aggregate_id));
-  if (aggregateIds.size !== aggregates.length) throw new Error(`${label} response is invalid`);
-  const knownAggregates = /* @__PURE__ */ new Set([...aggregateIds, ...candidates.map((entry) => entry.aggregate_id)]);
-  const nativeIds = new Set(array(totals.native_sources, label, 8).map((entry) => record(entry, label).source_id));
-  for (const aggregate of aggregates) for (const source of array(aggregate.sources, label, 82).map((entry) => record(entry, label))) {
-    if (source.kind === "channel" && !boolean(record(channels[Number(source.channel) - 1], label).enabled, label) || source.kind === "native_total" && !nativeIds.has(source.source_id) || source.kind === "aggregate" && !knownAggregates.has(source.aggregate_id)) throw new Error(`${label} response is invalid`);
-  }
-  const intent = record(configuration.totals_change_intent, label);
-  exactKeys(intent, ["adopt_managed_totals", "legacy_parent_decisions"], label);
-  boolean(intent.adopt_managed_totals, label);
-  const reviewed = /* @__PURE__ */ new Set();
-  array(intent.legacy_parent_decisions, label, 32).forEach((entry) => {
-    const decision = record(entry, label);
-    exactKeys(decision, ["child_id", "proposed_parent_id", "accepted"], label);
-    const child = id(decision.child_id, label);
-    id(decision.proposed_parent_id, label);
-    boolean(decision.accepted, label);
-    if (reviewed.has(child)) throw new Error(`${label} response is invalid`);
-    reviewed.add(child);
-  });
-  packageOptions$1(configuration, label, planTopology.board_count);
-  boolean(configuration.multi_reference_preparation_acknowledged, label);
+  const { voltageReferences, updateInterval, channels, configuration } = configurationFields(response, planTopology, label);
   const capabilities = record(response.capabilities, label);
   exactKeys(capabilities, ["configuration_authoritative", "native_totals_readable", "native_totals_writable", "managed_automatic_totals", "managed_advanced_totals", "multi_reference", "semantic_source", "reason_codes"], label);
   for (const key of ["configuration_authoritative", "native_totals_readable", "native_totals_writable", "managed_automatic_totals", "managed_advanced_totals", "multi_reference"]) boolean(capabilities[key], label);
@@ -1066,6 +1029,104 @@ function meterConfiguration(value, label) {
   if (impact.enabled_channel_count !== enabledChannels.length || impact.text_entity_count !== textCount || Number(impact.energy_entity_count) > Number(impact.numeric_entity_count)) throw new Error(`${label} response is invalid`);
   return value;
 }
+function validateDraftConfiguration(source, configuration) {
+  HelperApi.assertPublicPayload(configuration);
+  configurationFields({ configuration, totals: source.totals }, source.topology, "meter draft", true);
+  return configuration;
+}
+function configurationFields(response, planTopology, label, draft = false) {
+  const configuration = record(response.configuration, label);
+  exactKeys(configuration, ["meter", "channels", "default_totals", "automatic_totals", "aggregates", "power_quality", "status_fields", "multi_reference_preparation_acknowledged", "totals_change_intent"], label);
+  const meter = record(configuration.meter, label);
+  exactKeys(meter, ["friendly_name", "electrical_system", "line_frequency_hz", "update_interval_s", "voltage_layout", "voltage_references"], label);
+  string(meter.friendly_name, label);
+  enumeration(meter.electrical_system, ELECTRICAL_SYSTEMS, label);
+  const lineFrequency = integer(meter.line_frequency_hz, label);
+  if (lineFrequency !== 50 && lineFrequency !== 60) throw new Error(`${label} response is invalid`);
+  const updateInterval = integer(meter.update_interval_s, label);
+  if (!UPDATE_INTERVALS.has(updateInterval)) throw new Error(`${label} response is invalid`);
+  enumeration(meter.voltage_layout, VOLTAGE_LAYOUTS, label);
+  const voltageReferences = array(meter.voltage_references, label, 8).map((entry) => {
+    const reference = record(entry, label);
+    exactKeys(reference, ["reference_id", "label", "phase_label", "nominal_voltage_v", "transformer_model_id", "gain_voltage", "group_keys"], label);
+    const referenceId = id(reference.reference_id, label);
+    const referenceLabel = string(reference.label, label);
+    string(reference.phase_label, label);
+    const nominalVoltage = number(reference.nominal_voltage_v, label);
+    if (nominalVoltage < 1 || nominalVoltage > 600) throw new Error(`${label} response is invalid`);
+    id(reference.transformer_model_id, label);
+    const gain = integer(reference.gain_voltage, label);
+    if (gain < 1 || gain > 65535) throw new Error(`${label} response is invalid`);
+    const groupKeys2 = array(reference.group_keys, label, 14).map((key) => id(key, label));
+    if (!groupKeys2.length) throw new Error(`${label} response is invalid`);
+    return { reference_id: referenceId, label: referenceLabel, group_keys: groupKeys2 };
+  });
+  if (!voltageReferences.length || new Set(voltageReferences.map((reference) => reference.reference_id)).size !== voltageReferences.length) {
+    throw new Error(`${label} response is invalid`);
+  }
+  const expectedGroups = Array.from({ length: planTopology.board_count }, (_2, board) => board === 0 ? ["main_1", "main_2"] : [`addon${board}_1`, `addon${board}_2`]).flat();
+  const referenceGroups = voltageReferences.flatMap((reference) => reference.group_keys);
+  if (referenceGroups.length !== planTopology.group_count || new Set(referenceGroups).size !== referenceGroups.length || !exactStrings([...referenceGroups].sort(), [...expectedGroups].sort())) throw new Error(`${label} response is invalid`);
+  const channels = array(configuration.channels, label, 42);
+  if (channels.length !== planTopology.ct_count) throw new Error(`${label} response is invalid`);
+  channels.forEach((entry, index) => {
+    const channel = record(entry, label);
+    exactKeys(channel, ["channel", "enabled", "name", "model_id", "reporting_multiplier", "role", "voltage_reference_id", "custom_gain_ct", "custom_label", "burden_output_acknowledged"], label);
+    const referenceId = id(channel.voltage_reference_id, label);
+    const board = Math.floor(index / 6);
+    const group = Math.floor(index % 6 / 3) + 1;
+    const groupKey = board === 0 ? `main_${group}` : `addon${board}_${group}`;
+    const owner = voltageReferences.find((reference) => reference.group_keys.includes(groupKey))?.reference_id;
+    if (integer(channel.channel, label) !== index + 1 || ![1, 2, 4, 8].includes(number(channel.reporting_multiplier, label)) || referenceId !== owner) throw new Error(`${label} response is invalid`);
+    const enabled = boolean(channel.enabled, label);
+    if (!draft || channel.name !== "") string(channel.name, label);
+    id(channel.model_id, label);
+    const role = enumeration(channel.role, CIRCUIT_ROLES, label);
+    if (enabled && role === "unused" || !enabled && role !== "unused") throw new Error(`${label} response is invalid`);
+    if (channel.custom_gain_ct !== null && (integer(channel.custom_gain_ct, label) < 1 || integer(channel.custom_gain_ct, label) > 65535)) throw new Error(`${label} response is invalid`);
+    if (channel.custom_label !== null) string(channel.custom_label, label);
+    boolean(channel.burden_output_acknowledged, label);
+  });
+  const totals = totalsInventory(response.totals, label, planTopology.ct_count);
+  const defaults = record(configuration.default_totals, label);
+  exactKeys(defaults, ["overall", "boards"], label);
+  totalOutputs(defaults.overall, label);
+  const boards = array(defaults.boards, label, 7);
+  if (boards.length !== (planTopology.board_count === 1 ? 0 : planTopology.board_count)) throw new Error(`${label} response is invalid`);
+  boards.forEach((entry, index) => {
+    const board = record(entry, label);
+    exactKeys(board, ["board_index", "outputs"], label);
+    if (integer(board.board_index, label) !== index) throw new Error(`${label} response is invalid`);
+    totalOutputs(board.outputs, label);
+  });
+  const automatic = automaticSettings(configuration.automatic_totals, label);
+  const candidates = array(totals.automatic_candidates, label, 4).map((entry) => record(entry, label));
+  if (!draft && automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
+  const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count, draft));
+  const aggregateIds = new Set(aggregates.map((entry) => entry.aggregate_id));
+  if (aggregateIds.size !== aggregates.length) throw new Error(`${label} response is invalid`);
+  const knownAggregates = /* @__PURE__ */ new Set([...aggregateIds, ...candidates.map((entry) => entry.aggregate_id)]);
+  const nativeIds = new Set(array(totals.native_sources, label, 8).map((entry) => record(entry, label).source_id));
+  for (const aggregate of aggregates) for (const source of array(aggregate.sources, label, 82).map((entry) => record(entry, label))) {
+    if (source.kind === "channel" && !boolean(record(channels[Number(source.channel) - 1], label).enabled, label) || source.kind === "native_total" && !nativeIds.has(source.source_id) || !draft && source.kind === "aggregate" && !knownAggregates.has(source.aggregate_id)) throw new Error(`${label} response is invalid`);
+  }
+  const intent = record(configuration.totals_change_intent, label);
+  exactKeys(intent, ["adopt_managed_totals", "legacy_parent_decisions"], label);
+  boolean(intent.adopt_managed_totals, label);
+  const reviewed = /* @__PURE__ */ new Set();
+  array(intent.legacy_parent_decisions, label, 32).forEach((entry) => {
+    const decision = record(entry, label);
+    exactKeys(decision, ["child_id", "proposed_parent_id", "accepted"], label);
+    const child = id(decision.child_id, label);
+    id(decision.proposed_parent_id, label);
+    boolean(decision.accepted, label);
+    if (reviewed.has(child)) throw new Error(`${label} response is invalid`);
+    reviewed.add(child);
+  });
+  packageOptions$1(configuration, label, planTopology.board_count);
+  boolean(configuration.multi_reference_preparation_acknowledged, label);
+  return { voltageReferences, updateInterval, channels, configuration };
+}
 function packageOptions$1(value, label, boardCount) {
   const item = record(value, label);
   for (const key of ["power_quality", "status_fields"]) {
@@ -1085,7 +1146,7 @@ function ctInventory(value, label) {
   channels.forEach((entry, index) => {
     const channel = record(entry, label);
     exactKeys(channel, ["channel", "name", "raw_gain_ct", "reporting_multiplier", "selected_model_id", "selection_verified_against_config", "address", "display_label", "stored_selection_present"], label);
-    const channelNumber = integer(channel.channel, label);
+    const channelNumber2 = integer(channel.channel, label);
     string(channel.name, label);
     integer(channel.raw_gain_ct, label);
     number(channel.reporting_multiplier, label);
@@ -1100,7 +1161,7 @@ function ctInventory(value, label) {
     const groupIndex = integer(address.group_index, label);
     const phase = enumeration(address.phase, PHASES, label);
     const expectedChannel = index + 1;
-    if (channelNumber !== expectedChannel || addressChannel !== expectedChannel || boardIndex !== Math.floor(index / 6) || groupIndex !== Math.floor(index % 6 / 3) || phase !== ["A", "B", "C"][index % 3]) throw new Error(`${label} response is invalid`);
+    if (channelNumber2 !== expectedChannel || addressChannel !== expectedChannel || boardIndex !== Math.floor(index / 6) || groupIndex !== Math.floor(index % 6 / 3) || phase !== ["A", "B", "C"][index % 3]) throw new Error(`${label} response is invalid`);
   });
   const catalog = record(item.catalog, label);
   exactKeys(catalog, ["presets", "source_repository", "source_ref", "schema_version"], label);
@@ -1293,15 +1354,15 @@ function offsetReadiness(value, label, expectedBoard, expectedStage) {
     if (roles2.has(role) || expectedRoles.get(role) !== quantity) throw new Error(`${label} response is invalid`);
     roles2.add(role);
     const entityReady = boolean(entity.ready, label);
-    const reasons2 = array(entity.reasons, label, 12).map((reason) => string(reason, label));
+    const reasons22 = array(entity.reasons, label, 12).map((reason) => string(reason, label));
     let expectedReasons;
     if (entity.window === null) {
-      if (entityReady || reasons2.length !== 1) throw new Error(`${label} response is invalid`);
-      if (reasons2[0] === disconnectedReason) ++disconnectedEntities;
-      else if (!reasons2[0].startsWith(unavailablePrefix) || reasons2[0].slice(unavailablePrefix.length).trim().length === 0) {
+      if (entityReady || reasons22.length !== 1) throw new Error(`${label} response is invalid`);
+      if (reasons22[0] === disconnectedReason) ++disconnectedEntities;
+      else if (!reasons22[0].startsWith(unavailablePrefix) || reasons22[0].slice(unavailablePrefix.length).trim().length === 0) {
         throw new Error(`${label} response is invalid`);
       }
-      expectedReasons = reasons2;
+      expectedReasons = reasons22;
     } else {
       const window2 = record(entity.window, label);
       exactKeys(window2, ["values", "received_at", "connection_generation", "mean", "minimum", "maximum", "absolute_peak", "absolute_spread"], label);
@@ -1328,14 +1389,14 @@ function offsetReadiness(value, label, expectedBoard, expectedStage) {
         if (spread > voltagePresentSpread) expectedReasons.push("absolute spread exceeds voltage_present_spread_volts");
       }
     }
-    if (!exactStrings(reasons2, expectedReasons) || entityReady !== (expectedReasons.length === 0)) throw new Error(`${label} response is invalid`);
+    if (!exactStrings(reasons22, expectedReasons) || entityReady !== (expectedReasons.length === 0)) throw new Error(`${label} response is invalid`);
     topLevelReasons.push(...expectedReasons.map((reason) => `${role}: ${reason}`));
   });
-  const reasons = array(item.reasons, label, 100).map((reason) => string(reason, label));
+  const reasons2 = array(item.reasons, label, 100).map((reason) => string(reason, label));
   const connectionChangedReasons = [...topLevelReasons, "connection generation changed while collecting readiness"];
-  const disconnected = disconnectedEntities === entities.length && exactStrings(reasons, [disconnectedReason]);
-  const reasonsMatch = disconnected || disconnectedEntities === 0 && (exactStrings(reasons, topLevelReasons) || exactStrings(reasons, connectionChangedReasons));
-  if (roles2.size !== expectedRoles.size || !reasonsMatch || ready !== (reasons.length === 0)) throw new Error(`${label} response is invalid`);
+  const disconnected = disconnectedEntities === entities.length && exactStrings(reasons2, [disconnectedReason]);
+  const reasonsMatch = disconnected || disconnectedEntities === 0 && (exactStrings(reasons2, topLevelReasons) || exactStrings(reasons2, connectionChangedReasons));
+  if (roles2.size !== expectedRoles.size || !reasonsMatch || ready !== (reasons2.length === 0)) throw new Error(`${label} response is invalid`);
   return value;
 }
 function signedTable(value, label) {
@@ -1613,6 +1674,87 @@ function activeWork(value, label, expected) {
   if (item.verified_calibration !== null) restart(item.verified_calibration, label, expected);
   return value;
 }
+function channelNumber(value) {
+  const ct = integer(value, "channel");
+  if (ct < 1 || ct > 42) throw new Error("Invalid CT");
+  return ct;
+}
+function channelNames(value) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of array(value, "channel names", 42)) {
+    const name = record(item, "channel name");
+    exactKeys(name, ["channel", "name"], "channel name");
+    const ct = channelNumber(name.channel);
+    if (seen.has(ct)) throw new Error("Duplicate CT");
+    seen.add(ct);
+    string(name.name, "name", true);
+  }
+}
+function overview(value, deviceId) {
+  const item = record(value, "meter overview");
+  exactKeys(item, [
+    "device_id",
+    "connected",
+    "connection_generation",
+    "firmware_version",
+    "configuration_filename",
+    "last_verified_calibration_at",
+    "ha_labels"
+  ], "meter overview");
+  if (item.device_id !== deviceId || integer(item.connection_generation, "generation") < 0) throw new Error("Wrong device");
+  boolean(item.connected, "connected");
+  string(item.firmware_version, "firmware", true);
+  string(item.configuration_filename, "filename", true);
+  const date = string(item.last_verified_calibration_at, "verified", true);
+  if (date && !Number.isFinite(Date.parse(date))) throw new Error("Invalid verification date");
+  channelNames(item.ha_labels);
+  return value;
+}
+const targetKeys = ["channel", "metric", "entity_id", "old_name", "new_name", "custom_name"];
+function labelPreview(value, request) {
+  const item = record(value, "label preview");
+  exactKeys(item, ["preview_id", "changes", "skipped", "channel_names"], "label preview");
+  if (!/^[0-9a-f]{32}$/.test(id(item.preview_id, "preview"))) throw new Error("Invalid preview id");
+  channelNames(item.channel_names);
+  const ids = /* @__PURE__ */ new Set();
+  for (const key of ["changes", "skipped"]) {
+    for (const raw of array(item[key], key, 420)) {
+      const row = record(raw, key);
+      const ct = channelNumber(row.channel);
+      const requested = request.changes.find((change) => change.channel === ct);
+      if (!requested) throw new Error("Unexpected channel");
+      string(row.metric, "metric");
+      if (key === "skipped") {
+        exactKeys(row, ["channel", "metric", "reason"], key);
+        enumeration(row.reason, /* @__PURE__ */ new Set(["custom_name_preserved", "unproven_identity", "unchanged"]), "skip reason");
+        continue;
+      }
+      exactKeys(row, targetKeys, key);
+      const entity = string(row.entity_id, "entity");
+      string(row.old_name, "old name");
+      if (!entity.startsWith("sensor.") || ids.has(entity) || !string(row.new_name, "new name").startsWith(requested.name + " ") || boolean(row.custom_name, "custom") && !request.replace_custom_names) throw new Error("Unexpected rename");
+      ids.add(entity);
+    }
+  }
+  return value;
+}
+function labelResults(value, preview) {
+  const item = record(value, "label results");
+  exactKeys(item, ["mode", "results", "partial_failure"], "label results");
+  const results = array(item.results, "results", 420);
+  if (item.mode !== "home_assistant_labels" || results.length !== preview.changes.length) throw new Error("Missing rename result");
+  let partial = false;
+  results.forEach((raw, index) => {
+    const row = record(raw, "result");
+    exactKeys(row, [...targetKeys, "state", "reason"], "result");
+    if (targetKeys.some((key) => row[key] !== preview.changes[index][key])) throw new Error("Unexpected rename result");
+    enumeration(row.state, /* @__PURE__ */ new Set(["updated", "failed"]), "rename state");
+    if (row.reason !== (row.state === "failed" ? "registry_update_failed" : null)) throw new Error("Unexpected rename status");
+    partial ||= row.state === "failed";
+  });
+  if (partial !== item.partial_failure) throw new Error("Inconsistent rename status");
+  return results;
+}
 class HelperApi {
   constructor(hass, entryId) {
     this.hass = hass;
@@ -1680,6 +1822,10 @@ class HelperApi {
       source_sha256: sourceSha256,
       configuration
     });
+    this.getMeterOverview = (deviceId) => this.call("get_meter_overview", (value) => overview(value, deviceId), { device_id: deviceId });
+    this.subscribeMeterReadings = (deviceId, callback) => this.subscribe("subscribe_meter_readings", { device_id: deviceId }, parseMeterReadings, callback);
+    this.previewHaLabels = (request) => this.call("preview_ha_labels", (value) => labelPreview(value, request), { ...request });
+    this.applyHaLabels = (request, preview) => this.call("set_ha_labels", (value) => labelResults(value, preview), { ...request, preview_id: preview.preview_id });
     this.setHaLabels = (deviceId, planId, sourceSha256, changes) => this.call("set_ha_labels", (value) => value, {
       device_id: deviceId,
       plan_id: planId,
@@ -1800,7 +1946,7 @@ class HelperApi {
     }, (value) => transaction(value, "subscribe_config_transaction"), callback);
     this.subscribeSession = (sessionId, callback) => this.subscribe("subscribe_session", { session_id: sessionId }, (value) => session(value, "subscribe_session"), callback);
   }
-  static assertPublicPayload(value, transactionStatus = false, depth = 0, field = "", allowChangeKey = false, activeWork2 = false) {
+  static assertPublicPayload(value, transactionStatus = false, depth = 0, field = "", allowChangeKey = false, activeWork2 = false, groupedLabels = false) {
     if (depth > 8) throw new Error("payload nesting is too deep");
     if (Array.isArray(value)) {
       if (value.length > 100) throw new Error(`unsafe collection ${field || "value"} refused`);
@@ -1831,7 +1977,10 @@ class HelperApi {
       if (key.toLowerCase() !== "raw_gain_ct" && PRIVATE_FIELD.test(key)) {
         throw new Error(`private field ${key} refused`);
       }
-      if (transactionStatus && key === "changes" && Array.isArray(item)) {
+      if (groupedLabels && depth === 0 && ["changes", "skipped", "results"].includes(key) && Array.isArray(item)) {
+        if (item.length > 420) throw new Error("Too many label targets");
+        for (const target of item) this.assertPublicPayload(target, false, depth + 2);
+      } else if (transactionStatus && key === "changes" && Array.isArray(item)) {
         if (item.length > 100) throw new Error("unsafe collection changes refused");
         for (const change of item) this.assertPublicPayload(change, false, depth + 2, "", true);
       } else {
@@ -1856,7 +2005,8 @@ class HelperApi {
       0,
       "",
       false,
-      ["get_active_work", "preview_offset_preparation", "preview_offset_finalization"].includes(operation)
+      ["get_active_work", "preview_offset_preparation", "preview_offset_finalization"].includes(operation),
+      operation === "preview_ha_labels" || operation === "set_ha_labels" && "preview_id" in data
     );
     return validator(result);
   }
@@ -1880,6 +2030,176 @@ class HelperApi {
     }
   }
 }
+const reasons = {
+  unchanged: "Already named",
+  unproven_identity: "Could not verify sensor identity",
+  custom_name_preserved: "Kept your custom name"
+};
+function labelReviewStep({ request, preview, results }, busy, actions) {
+  const failed = results?.filter((row) => row.state === "failed") ?? [];
+  const custom = request.replace_custom_names || preview.skipped.some((row) => row.reason === "custom_name_preserved");
+  return b`<section class="label-review">
+    <p>Only display names change. Entity IDs, history, automation references by ID and meter firmware stay the same.</p>
+    ${results ? b`<div class=${failed.length ? "error-panel" : "info-band"}
+      role=${failed.length ? "alert" : "status"} tabindex="-1">
+      ${results.length - failed.length} of ${results.length} names saved.
+      ${failed.length ? b`<p>Could not save ${failed.map((row) => row.new_name).join(", ")}.
+        Review the remaining edits before trying again.</p>` : A}
+    </div>` : A}
+    ${!results && custom ? b`<label class="check-row">
+      <input type="checkbox" ?disabled=${busy} .checked=${request.replace_custom_names}
+        @change=${(e2) => actions.review(e2.target.checked)} />
+      Include existing custom names in this review</label>` : A}
+    ${preview.changes.length ? b`<h2>${preview.changes.length} sensor names</h2>` : b`<p role="status">No eligible names to change.</p>`}
+    <ul class="change-list">${preview.changes.map((row, i4) => b`<li>
+      <strong>CT${row.channel}</strong> · ${row.old_name} → <strong>${row.new_name}</strong>
+      ${row.custom_name ? " · replaces custom name" : ""}
+      ${results ? results[i4]?.state === "updated" ? " · Saved" : " · Failed" : ""}
+      <div><code>${row.entity_id}</code></div>
+    </li>`)}</ul>
+    ${preview.skipped.length ? b`<h2>Unchanged</h2>
+      <ul>${preview.skipped.map((row) => b`<li>CT${row.channel} · ${row.metric.replaceAll("_", " ")} · ${reasons[row.reason]}
+        ${row.metric === "amps" && row.reason === "custom_name_preserved" ? preview.channel_names.find((item) => item.channel === row.channel)?.name : A}</li>`)}</ul>` : A}
+    <footer class="action-footer">
+      <button class="secondary" ?disabled=${busy} @click=${actions.back}>${results ? "Return to circuits" : "Back"}</button>
+      ${failed.length ? b`<button class="primary" data-action="retry-labels" ?disabled=${busy}
+        @click=${() => actions.review(request.replace_custom_names)}>Review remaining names</button>` : !results && preview.changes.length ? b`<button class="primary" data-action="apply-labels" ?disabled=${busy}
+          @click=${actions.apply}>${busy ? "Working…" : "Save Home Assistant names"}</button>` : A}
+    </footer>
+  </section>`;
+}
+function draftKey(user, entry, meter) {
+  return user && entry && meter ? "csemh:draft:1:" + JSON.stringify([user, entry, meter]) : null;
+}
+function writeDraft(key, draft) {
+  if (!key) return false;
+  try {
+    if (!draft || !draft.meter && !draft.labels.length) {
+      sessionStorage.removeItem(key);
+    } else {
+      const json = JSON.stringify(draft, (field, value) => field.endsWith("_acknowledged") || field === "totals_change_intent" ? void 0 : value);
+      sessionStorage.setItem(key, json);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function quarantine({ meter, labels }) {
+  if (!meter) return { labels, previous: null };
+  if (typeof meter.meter?.friendly_name !== "string" || !Array.isArray(meter.channels) || meter.channels.length < 6 || meter.channels.length > 42 || meter.channels.length % 6 !== 0 || meter.channels.some((ct, index) => ct?.channel !== index + 1 || typeof ct.name !== "string" || typeof ct.role !== "string" || typeof ct.model_id !== "string")) return null;
+  return { labels, previous: {
+    name: meter.meter.friendly_name,
+    channels: meter.channels.map(({ channel, name, role, model_id }) => ({ channel, name, role, model_id })),
+    details: JSON.stringify(meter, null, 2)
+  } };
+}
+function readDraft(key, source) {
+  if (!key) return null;
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw || raw.length > 256e3) return null;
+    const item = JSON.parse(raw);
+    HelperApi.assertPublicPayload(item);
+    if (!/^[a-f0-9]{64}$/.test(item.source) || !Array.isArray(item.labels) || item.labels.length > 42 || item.labels.some(({ channel, name }) => !Number.isInteger(channel) || channel < 1 || channel > 42 || typeof name !== "string") || new Set(item.labels.map((x2) => x2.channel)).size !== item.labels.length) return null;
+    if (item.source !== source.source_sha256) return quarantine(item);
+    if (item.labels.some((item2) => item2.channel > source.topology.ct_count)) return null;
+    if (item.meter) {
+      try {
+        const base = source.configuration;
+        const meter = {
+          ...item.meter,
+          channels: item.meter.channels.map((ct, i4) => {
+            const saved = base.channels[i4];
+            const unchanged = saved && ct.model_id === saved.model_id && ct.custom_gain_ct === saved.custom_gain_ct && ct.reporting_multiplier === saved.reporting_multiplier;
+            return { ...ct, burden_output_acknowledged: Boolean(unchanged && saved.burden_output_acknowledged) };
+          }),
+          multi_reference_preparation_acknowledged: false,
+          totals_change_intent: { adopt_managed_totals: false, legacy_parent_decisions: [] }
+        };
+        item.meter = validateDraftConfiguration(source, meter);
+      } catch {
+        if (!item.labels.length) return null;
+        item.meter = null;
+      }
+    }
+    return item;
+  } catch {
+    return null;
+  }
+}
+function meterHome(data, open) {
+  const { overview: overview2, mode, busy, blocked, authority } = data;
+  const date = overview2.last_verified_calibration_at;
+  const legacy = mode === "legacy_editable";
+  const editable = mode === "helper_managed";
+  const action = (id2, title, description, primary = false) => b`<button class=${primary ? "primary" : "secondary"} data-action=${id2}
+      ?disabled=${busy || data.stale && id2 !== "live" && id2 !== "retry"} @click=${() => open(id2)}><strong>${title}</strong><span>${description}</span></button>`;
+  return b`<section aria-labelledby="step-heading">
+    <div class="meter-facts">
+      <div class="meter-connection">
+        <strong class=${overview2.connected ? "connected" : ""}>${overview2.connected ? "Connected" : "Offline"}</strong>
+        ${data.channels ? b`<span>${data.channels} CTs · ${data.channels / 6} ${data.channels === 6 ? "board" : "boards"}</span>` : A}
+      </div>
+      <dl>
+        <div><dt>Firmware</dt><dd>${overview2.firmware_version ?? "Unknown"}</dd></div>
+        <div><dt>Configuration</dt><dd>${overview2.configuration_filename ?? "No linked file"}
+          ${!blocked ? b`<div>${editable ? "Managed by Helper" : legacy ? "Existing configuration" : "Runtime access only"}</div>` : A}</dd></div>
+        <div><dt>Last verified calibration</dt><dd>
+          ${date ? b`<time datetime=${date}>${new Date(date).toLocaleString()}</time>` : authority ? "Date unknown" : "No verified date"}
+          ${authority ? b`<div>${authority === "configuration" ? "Saved in configuration" : "Saved in meter flash"}</div>` : A}
+        </dd></div>
+      </dl>
+    </div>
+    ${data.meterEdits || data.nameEdits ? b`<p class="info-band" role="status">
+      Unsaved in this tab · ${data.meterEdits} meter changes · ${data.nameEdits} Home Assistant name changes</p>` : A}
+    ${blocked ? b`<p class="warning-band">Showing last known details. Reconnect the meter and retry to check for unfinished work.</p>` : b`<h2>Meter tasks</h2>
+        ${legacy ? b`<p>Review the existing configuration before choosing to manage circuits or totals with Helper.</p>` : A}
+        ${mode === "runtime_only" ? b`<p>View readings or calibrate the meter. Editing circuits and totals requires a linked configuration.</p>` : A}`}
+    <div class="meter-tasks">
+      ${blocked ? action("retry", "Retry connection", "Check this meter again", true) : b`
+        ${editable ? action("edit-circuits", "Edit circuits", "Names, CT models and circuit roles", true) : A}
+        ${action("live", "Live readings", "View power and current or identify a circuit", !editable)}
+        ${action("calibrate", "Calibrate", "Use the saved meter settings")}
+        ${editable ? action("totals", "Manage totals", "Review sources and formulas") : A}
+        ${editable || legacy ? action(
+    "configure-meter",
+    legacy ? "Review existing configuration" : "Configure meter",
+    legacy ? "Choose calibration only or manage with Helper" : "Electrical profile, reporting and measurements"
+  ) : A}
+      `}
+    </div>
+    <button class="secondary" data-action="choose" ?disabled=${busy} @click=${() => open("choose")}>
+      ${data.devices > 1 ? "Choose another meter" : "Set up another meter"}</button>
+  </section>`;
+}
+const meterStyles = i$5`
+  .meter-home { max-width: 960px; margin: auto; overflow-wrap: anywhere; }
+  .meter-home h1 { margin: 8px 0 18px; }
+  .meter-home h2 { margin: 24px 0 10px; }
+  .meter-facts { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 20px; }
+  .meter-connection { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; }
+  .meter-connection .connected { color: var(--success); }
+  .meter-connection strong::before { content: "●"; margin-right: 6px; }
+  .meter-facts dl, .meter-tasks { display: grid; gap: 12px; margin: 14px 0 0; }
+  .meter-facts dl { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); border-top: 1px solid var(--border); padding-top: 12px; }
+  .meter-facts dt { color: var(--muted); }
+  .meter-facts dd { margin: 0; font-weight: 500; }
+  .meter-tasks { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); margin: 0 0 22px; }
+  .meter-tasks button { text-align: start; display: grid; gap: 2px; padding: 14px 18px; }
+  .meter-tasks strong { font-size: 1.1rem; }
+  .meter-tasks span { font-weight: normal; }
+  .change-list { list-style: none; padding: 0; }
+  .change-list li { padding: 10px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+  .label-review .action-footer { gap: 8px; }
+  .label-review .action-footer button { min-width: 0; white-space: normal; }
+  @media(max-width: 530px) {
+    .meter-facts dl { gap: 8px; }
+    .meter-facts dl > div { display: grid; grid-template-columns: 42% 1fr; gap: 6px; }
+    .meter-tasks button { padding: 10px 14px; }
+    .meter-tasks { gap: 8px; }
+  }
+`;
 function generatedTotalId(name) {
   const words = name.match(/[A-Z]+(?=[A-Z][a-z]|[^a-zA-Z]|$)|[A-Z]?[a-z]+|[0-9]+/g) ?? [];
   let stem = words.map((word, index) => index === 0 ? word.toLowerCase() : `${word[0].toUpperCase()}${word.slice(1).toLowerCase()}`).join("") || "total";
@@ -1960,7 +2280,8 @@ const emptyTotals = {
   stale_automatic_total_settings: [],
   migration: { parent_review_required: false, legacy_parent_links: [], native_visibility_confirmation_required: false, native_visibility_resolved: false }
 };
-function configReview(status, configuration = null, impact = null, totals = null, unchanged = false) {
+function configReview(status, configuration = null, impact = null, totals = null, unchanged = false, semantic = null) {
+  const settings = status?.changes.length ? b`<table aria-label="Changed settings"><thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead><tbody>${status.changes.map((change) => b`<tr><td>${change.key}</td><td>${change.old_value ?? "Not previously set"}</td><td>${change.new_value}</td></tr>`)}</tbody></table>` : A;
   const diff = (status?.redacted_diff || (unchanged ? "No configuration file changes." : "No reviewed configuration changes yet.")).split(/\r?\n/);
   const diffLine = (line) => {
     const kind = line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
@@ -1983,8 +2304,10 @@ function configReview(status, configuration = null, impact = null, totals = null
   return b`
     <section class="review-region" aria-labelledby="review-heading">
       <h2 id="review-heading">Review changes</h2>
-      ${unchanged ? b`<p>Review the configuration before confirming the unchanged file.</p>` : b`<p class="warning-band">Firmware changes can alter Home Assistant entity names and keys. Review every change before Apply.</p>`}
-      ${status?.changes.length ? b`<table aria-label="Changed settings"><thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead><tbody>${status.changes.map((change) => b`<tr><td>${change.key}</td><td>${change.old_value ?? "Not previously set"}</td><td>${change.new_value}</td></tr>`)}</tbody></table>` : ""}
+      ${unchanged ? b`<p>Review the configuration before confirming the unchanged file.</p>` : b`<p class="warning-band">Firmware edits can change entity IDs. Check dashboards, automations and energy history after installation.</p>`}
+      ${semantic ?? A}
+      ${settings !== A && semantic && semantic !== A ? b`<details><summary>Changed settings and technical keys</summary>
+        <div class="review-table">${settings}</div></details>` : settings}
       ${configuration ? b`<details class="full-configuration"><summary>Full configuration</summary>
         <h3>Meter</h3>
         <dl class="status-list"><div><dt>Electrical profile</dt><dd>${configuration.meter.electrical_system.replaceAll("_", " ")} · ${configuration.meter.line_frequency_hz} Hz</dd></div><div><dt>Reporting interval</dt><dd>${configuration.meter.update_interval_s} seconds</dd></div><div><dt>Friendly name</dt><dd>${configuration.meter.friendly_name}</dd></div></dl>
@@ -2016,6 +2339,105 @@ function configReview(status, configuration = null, impact = null, totals = null
       </details>
     </section>
   `;
+}
+const boardName = (board) => board ? `Add-on ${board}` : "Main Board";
+const readable = (value) => value.replaceAll("_", " ");
+function totalRows({ configuration: config, totals }) {
+  const rows = /* @__PURE__ */ new Map();
+  rows.set("overall", { name: "Overall meter total", formula: "", outputs: config.default_totals.overall });
+  for (const { board_index, outputs } of config.default_totals.boards) {
+    rows.set(`board:${board_index}`, { name: `${boardName(board_index)} total`, formula: "", outputs });
+  }
+  const enabled = totals.automatic_totals.flatMap(({ candidate, enabled: enabled2, outputs }) => enabled2 ? [{ ...candidate, outputs }] : []);
+  for (const item of [...enabled, ...config.aggregates]) {
+    let formula;
+    try {
+      formula = sourceFormula(item.sources, totals, config.aggregates);
+      if (item.measurement_method === "one_ct_double_power") formula = `2 × ${formula}`;
+      formula += ` · ${readable(item.role)} · ${readable(item.measurement_method)} · ${readable(item.energy_mode)}`;
+    } catch {
+      formula = "Source labels unavailable";
+    }
+    rows.set("total:" + item.aggregate_id, { name: item.name, formula, outputs: item.outputs });
+  }
+  return rows;
+}
+function reviewChanges(source, next) {
+  const before = source.configuration, after = next.configuration;
+  const sections = /* @__PURE__ */ new Map();
+  const add = (section, text) => {
+    if (!sections.has(section)) sections.set(section, []);
+    sections.get(section).push(text);
+  };
+  const compare = (section, label, oldValue, newValue) => {
+    if (oldValue !== newValue) add(section, `${label} · ${oldValue} → ${newValue}`);
+  };
+  const meter = "Meter and voltage references";
+  compare(meter, "Meter name", before.meter.friendly_name, after.meter.friendly_name);
+  compare(meter, "Electrical system", readable(before.meter.electrical_system), readable(after.meter.electrical_system));
+  compare(meter, "Line frequency (Hz)", before.meter.line_frequency_hz, after.meter.line_frequency_hz);
+  compare(meter, "Reporting interval (seconds)", before.meter.update_interval_s, after.meter.update_interval_s);
+  compare(meter, "Voltage layout", readable(before.meter.voltage_layout), readable(after.meter.voltage_layout));
+  const refs = (config) => new Map(config.meter.voltage_references.map((v2) => [v2.reference_id, `${v2.label} · ${v2.phase_label} · ${v2.nominal_voltage_v} V · ${v2.transformer_model_id} · gain ${v2.gain_voltage} · ${v2.group_keys.join(", ")}`]));
+  const oldRefs = refs(before), newRefs = refs(after);
+  for (const key of /* @__PURE__ */ new Set([...oldRefs.keys(), ...newRefs.keys()])) {
+    compare(meter, "Voltage reference", oldRefs.get(key) ?? "None", newRefs.get(key) ?? "Removed");
+  }
+  const entities = "Home Assistant impact";
+  const model = (ct) => ct.model_id === "custom" ? `${ct.custom_label ?? "Custom"} · gain ${ct.custom_gain_ct ?? "unchanged"}` : next.catalog.presets.find((p2) => p2.model_id === ct.model_id)?.label ?? (ct.model_id || "Unassigned");
+  for (const ct of after.channels) {
+    const old = before.channels.find((c2) => c2.channel === ct.channel);
+    if (!old) continue;
+    const section = `Circuits · ${boardName(Math.floor((ct.channel - 1) / 6))}`;
+    const key = `CT${ct.channel}`;
+    compare(section, `${key} name`, old.name, ct.name);
+    compare(section, `${key} use`, old.enabled ? "Used" : "Unused", ct.enabled ? "Used" : "Unused");
+    compare(section, `${key} role`, readable(old.role), readable(ct.role));
+    compare(section, `${key} model`, model(old), model(ct));
+    compare(section, `${key} reporting multiplier`, `×${old.reporting_multiplier}`, `×${ct.reporting_multiplier}`);
+    compare(section, `${key} voltage reference`, old.voltage_reference_id, ct.voltage_reference_id);
+    if (ct.enabled !== old.enabled) add(entities, `${key} · ${ct.enabled ? "Add" : "Remove"} circuit measurements`);
+    else if (ct.enabled && ct.name !== old.name) add(entities, `${key} · Rename measurements from ${old.name} to ${ct.name}`);
+  }
+  for (const key of ["power_quality", "status_fields"]) {
+    after[key].forEach((enabled, board) => {
+      if (enabled === before[key][board]) return;
+      const scope = `${boardName(board)} · ${key === "power_quality" ? "Power quality" : "Phase status"}`;
+      add("Measurement packages", `${scope} · ${enabled ? "Enable" : "Disable"}`);
+      add(entities, `${scope} · ${enabled ? "Add" : "Remove"} measurements`);
+    });
+  }
+  const previous = totalRows(source), proposed = totalRows(next);
+  let energyRisk = false;
+  for (const key of /* @__PURE__ */ new Set([...previous.keys(), ...proposed.keys()])) {
+    const old = previous.get(key), current = proposed.get(key);
+    const name = current?.name ?? old.name;
+    if (!old || !current) add("Totals", `${current ? "Add" : "Remove"} ${name} · ${(current ?? old).formula}`);
+    else {
+      compare("Totals", "Total name", old.name, current.name);
+      compare("Totals", name, old.formula, current.formula);
+      if (old.name !== current.name) add(entities, `Rename total · ${old.name} → ${current.name}`);
+    }
+    for (const metric of ["watts", "amps", "kwh"]) {
+      if (!!old?.outputs[metric] === !!current?.outputs[metric]) continue;
+      const action = current?.outputs[metric] ? "Add" : metric === "kwh" || !current ? "Remove" : "Hide";
+      add(entities, `${name} · ${action} ${metric === "kwh" ? "kWh" : metric === "watts" ? "Watts" : "Amps"}`);
+    }
+    if (old?.outputs.kwh && (!current?.outputs.kwh || old.name !== current.name || old.formula !== current.formula)) energyRisk = true;
+  }
+  if (after.totals_change_intent?.adopt_managed_totals) add("Totals", "Adopt existing totals for management by Helper");
+  for (const decision of after.totals_change_intent?.legacy_parent_decisions ?? []) {
+    const label = (id2) => after.aggregates.find((item) => item.aggregate_id === id2)?.name ?? id2;
+    add("Totals", `${label(decision.child_id)} · ${decision.accepted ? "Include in" : "Keep separate from"} ${label(decision.proposed_parent_id)}`);
+  }
+  const describe = (category) => b`<h3>${category}</h3><ul>
+    ${sections.get(category)?.map((row) => b`<li>${row}</li>`)}</ul>`;
+  if (!sections.size) return A;
+  return b`<div class="review-changes">
+    ${[...sections.keys()].filter((key) => key !== entities).map(describe)}
+    ${sections.has(entities) ? describe(entities) : A}
+    ${energyRisk ? b`<p class="warning-band">Changing an energy sensor can interrupt history or change what its statistics represent. Check the Energy dashboard after installation.</p>` : A}
+  </div>`;
 }
 function canAdoptTotals(meter) {
   return meter.capabilities.configuration_authoritative && (meter.capabilities.reason_codes.includes("source_totals_adoptable") || meter.totals.migration.native_visibility_resolved && !meter.capabilities.reason_codes.includes("config_contract_upgrade_required"));
@@ -2103,6 +2525,7 @@ function buildInstallStep(data, actions) {
   `;
   const labels = purpose === "save_calibration" ? { heading: "Save verified calibration", apply: "Write verified gains to ESPHome", compile: "Build firmware", install: "Install calibrated firmware" } : { heading: purpose === "offset_preparation" ? "Install offset preparation" : purpose === "offset_finalization" ? "Install captured offsets" : legacyMigration ? "Install reviewed helper configuration" : "Install meter configuration", apply: "Save and validate configuration", compile: "Build firmware", install: "Install on meter" };
   const state = status.state;
+  const semantic = status.purpose === "install_configuration" && data.sourceMeter && meterInventory && data.sourceMeter.source_sha256 === status.source_sha256 && meterInventory.source_sha256 === status.source_sha256 && data.sourceMeter.plan_id === meterInventory.plan_id && configuration === meterInventory.configuration && !correctionPending ? reviewChanges(data.sourceMeter, meterInventory) : null;
   const unchanged = purpose === "install_configuration" && status.redacted_diff === "" && ["previewed", "verified", "failed"].includes(state) && !status.progress.includes("ota_attempted") && !status.progress.includes("firmware_compiled");
   const retryClear = purpose === "save_calibration" && state === "verified";
   const busy = Boolean(pendingAction);
@@ -2128,8 +2551,11 @@ function buildInstallStep(data, actions) {
       ${purpose === "offset_preparation" ? b`<p>Installs a reviewed zero baseline for unfinished chips only. It does not calibrate. Return to the same board and stage, repeat physical preparation, then check readiness before Run.</p>` : ""}
       ${purpose === "offset_finalization" ? b`<p>Installs captured signed offsets, including zeros, with native restore disabled. Confirm configuration selection after install. This is not register readback and does not clear gain calibration.</p>` : ""}
       ${unchanged ? b`<p class="info-band" role="status">Configuration file is unchanged. Confirm to save Helper settings and continue. No firmware build or upload is needed.</p>` : ""}
-      <p class="info-band" role="status">${unchanged ? "Save Helper settings" : state === "previewed" ? "Changes have not been saved. Review → save and check → build → install" : state === "validated" ? "Saved to ESPHome; not installed on the meter. Build firmware next." : state === "install_confirmation_required" ? "Firmware is ready to install." : state === "verified" ? "Changes are active on the meter." : state.replaceAll("_", " ")}</p>
-      ${configReview(status, configuration, impact, meterInventory?.totals, unchanged)}
+      ${!unchanged ? b`<ol class="install-stages" aria-label="Installation stages">
+        ${["Review", "Save and validate", "Build firmware", "Install on meter", "Verify"].map((stage, index) => b`<li aria-current=${index === (waitingForStartup || state === "verified" ? 4 : state === "install_confirmation_required" ? 3 : state === "validated" ? 2 : pendingAction === "apply" ? 1 : 0) ? "step" : "false"}>${stage}</li>`)}
+      </ol>` : ""}
+      <p class="info-band" role="status">${unchanged ? "Save Helper settings" : state === "previewed" ? "Review the changes before saving." : state === "validated" ? "Saved to ESPHome; not installed on the meter. Build firmware next." : state === "install_confirmation_required" ? "Firmware is ready to install." : state === "verified" ? "Changes are active on the meter." : state.replaceAll("_", " ")}</p>
+      ${configReview(status, configuration, impact, meterInventory?.totals, unchanged, semantic)}
       ${meterInventory ? totalsMigrationReview(meterInventory, () => void 0, totalPreview, impact !== null, true) : ""}
       ${state === "failed" || retryableInstall ? b`
         <div class="recovery-panel" role="status">
@@ -2159,13 +2585,7 @@ function buildInstallStep(data, actions) {
         <span>Meter rebooting; waiting for startup verification.</span>
         <progress max="100" aria-label="Waiting for meter startup"></progress>
       </div>` : ""}
-      ${unchanged ? b`<div class="confirmation-actions">
-        ${state === "previewed" ? b`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Confirming…" : "Confirm unchanged configuration"}</button>` : ""}
-      </div>` : b`<div class="confirmation-actions">
-        ${state === "previewed" ? b`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Applying…" : labels.apply}</button>` : ""}
-        ${state === "validated" ? b`<button class="primary" @click=${compile} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "compile" ? "Compiling…" : labels.compile}</button>` : ""}
-        ${state === "install_confirmation_required" || retryClear ? b`<button class="primary" @click=${install} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "install" ? retryableInstall && !retryUpload ? "Checking…" : "Installing…" : retryClear ? "Retry clearing saved flash values" : retryUpload && state === "install_confirmation_required" ? "Retry installation" : persistenceFailure && deviceVerified ? "Finish saving Helper data" : retryableInstall ? "Retry verification" : labels.install}</button>` : ""}
-      </div>`}
+
       ${status?.validation_detail ? b`<dl class="status-list evidence-list">
         <div><dt>Validation code</dt><dd>${status.validation_detail.code ?? "unavailable"}</dd></div>
         <div><dt>Errors</dt><dd>${status.validation_detail.error_record_count} records (${status.validation_detail.reported_error_count === null ? "unreported" : `${status.validation_detail.reported_error_count} reported`})</dd></div>
@@ -2177,15 +2597,709 @@ function buildInstallStep(data, actions) {
       </div>` : ""}
       <footer class="action-footer">
         <button class="secondary" @click=${back} ?disabled=${busy || reviewBackBusy || !canLeaveTransaction(status, true)} aria-describedby=${!canLeaveTransaction(status, true) ? "transaction-back-reason" : ""}>${reviewBackBusy ? "Loading…" : "Back"}</button>
+      ${unchanged ? b`<div class="confirmation-actions">
+        ${state === "previewed" ? b`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Confirming…" : "Confirm unchanged configuration"}</button>` : ""}
+      </div>` : b`<div class="confirmation-actions">
+        ${state === "previewed" ? b`<button class="primary" @click=${apply} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "apply" ? "Applying…" : labels.apply}</button>` : ""}
+        ${state === "validated" ? b`<button class="primary" @click=${compile} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "compile" ? "Compiling…" : labels.compile}</button>` : ""}
+        ${state === "install_confirmation_required" || retryClear ? b`<button class="primary" @click=${install} ?disabled=${busy || reviewBackBusy || correctionPending}>${pendingAction === "install" ? retryableInstall && !retryUpload ? "Checking…" : "Installing…" : retryClear ? "Retry clearing saved flash values" : retryUpload && state === "install_confirmation_required" ? "Retry installation" : persistenceFailure && deviceVerified ? "Finish saving Helper data" : retryableInstall ? "Retry verification" : labels.install}</button>` : ""}
+      </div>`}
         ${state === "verified" && !retryClear ? b`<button class="primary" data-action="continue" @click=${continueFlow} ?disabled=${busy || reviewBackBusy || correctionPending}>Continue</button>` : ""}
       </footer>
       ${!canLeaveTransaction(status, true) ? b`<p id="transaction-back-reason" class="field-help">${backBlockedReason}</p>` : ""}
     </section>
   `;
 }
-function calibrationPlanStep(selected, choose, back, runtimeOnly, busy, proceed = () => void 0) {
+function freshMeasurement(m2, generation) {
+  return !!m2 && !m2.stale && m2.connection_generation === generation && Number.isFinite(m2.value);
+}
+function stableBaseline(samples, generation) {
+  const unique = [
+    ...new Map(
+      samples.filter((m2) => freshMeasurement(m2, generation)).map((m2) => [m2.sample_id, m2])
+    ).values()
+  ].slice(-3);
+  if (unique.length < 3) return null;
+  const values = unique.map((m2) => m2.value), mean = values.reduce((a2, b2) => a2 + b2, 0) / 3;
+  return Math.max(...values) - Math.min(...values) <= Math.max(5, Math.abs(mean) * 0.05) ? mean : null;
+}
+function rankChanges(baseline, channels, generation) {
+  return channels.flatMap((c2) => {
+    const b2 = baseline.get(c2.channel);
+    return b2 && freshMeasurement(c2.watts, generation) && c2.watts.sample_id !== b2.sample_id ? [{ channel: c2.channel, delta: c2.watts.value - b2.value }] : [];
+  }).sort((a2, b2) => Math.abs(b2.delta) - Math.abs(a2.delta));
+}
+class LiveReadings extends i$2 {
+  constructor() {
+    super(...arguments);
+    this.snapshot = null;
+    this.inventory = null;
+    this.ctCount = 6;
+    this.writable = false;
+    this.error = "";
+    this.sort = "ct";
+    this.stage = "idle";
+    this.selected = [];
+    this.name = "";
+    this.history = /* @__PURE__ */ new Map();
+    this.baseline = /* @__PURE__ */ new Map();
+    this.generation = -1;
+    this.device = "";
+  }
+  static {
+    this.properties = {
+      snapshot: { attribute: false },
+      inventory: { attribute: false },
+      ctCount: { type: Number },
+      writable: { type: Boolean },
+      error: { type: String },
+      sort: { state: true },
+      stage: { state: true },
+      selected: { state: true },
+      name: { state: true }
+    };
+  }
+  static {
+    this.styles = i$5`
+    :host {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    .overview {
+      overflow: auto;
+      max-height: 32rem;
+      border: 1px solid #aaa;
+    }
+    .overview:focus-visible {
+      outline: 3px solid #1976d2;
+    }
+    thead {
+      position: sticky;
+      top: 0;
+      background: var(--card-background-color, #fff);
+    }
+    [data-guided] {
+      padding: 1rem;
+      border: 1px solid #888;
+      border-radius: 0.5rem;
+      margin: 1rem 0;
+    }
+    .cards {
+      max-height: 18rem;
+      overflow: auto;
+    }
+    .cards label {
+      flex: 1 1 12rem;
+      min-width: 0;
+    }
+    button,
+    input,
+    select {
+      max-width: 100%;
+    }
+    button {
+      min-height: 44px;
+      white-space: normal;
+    }
+    input[type="checkbox"] {
+      width: 24px;
+      height: 24px;
+      vertical-align: middle;
+    }
+    th,
+    td {
+      min-width: 7rem;
+    }
+    @media (max-width: 400px) {
+      [data-guided] {
+        padding: 0.5rem;
+      }
+      button {
+        width: 100%;
+        margin: 0.3rem 0;
+      }
+      .cards {
+        max-height: 14rem;
+      }
+    }
+    :host {
+      display: block;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    td,
+    th {
+      text-align: left;
+      padding: 0.55rem;
+      border-bottom: 1px solid #aaa;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+      padding: 0.55rem;
+      margin: 0.3rem;
+    }
+    button {
+      cursor: pointer;
+    }
+    .warning {
+      padding: 1rem;
+      border: 2px solid #b97700;
+    }
+    .cards {
+      display: flex;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    caption {
+      text-align: left;
+    }
+    label {
+      display: inline-block;
+    }
+    @media (max-width: 400px) {
+      button { margin: 0.3rem 0; }
+    }
+  `;
+  }
+  willUpdate(changed) {
+    if (!changed.has("snapshot")) return;
+    const s2 = this.snapshot;
+    if (!s2?.connected) {
+      this.history.clear();
+      this.baseline.clear();
+      this.stage = "idle";
+      this.selected = [];
+      return;
+    }
+    if (s2.device_id !== this.device || s2.connection_generation !== this.generation) {
+      this.generation = s2.connection_generation;
+      this.device = s2.device_id;
+      this.history.clear();
+      this.baseline.clear();
+      this.stage = "idle";
+      this.selected = [];
+    }
+    for (const c2 of s2.channels) {
+      if (freshMeasurement(c2.watts, s2.connection_generation)) {
+        const h2 = this.history.get(c2.channel) ?? [];
+        if (h2.at(-1)?.sample_id !== c2.watts.sample_id)
+          this.history.set(c2.channel, [...h2, c2.watts].slice(-3));
+      } else {
+        this.history.delete(c2.channel);
+      }
+    }
+  }
+  capture() {
+    const s2 = this.snapshot;
+    if (!s2?.connected) return;
+    this.baseline.clear();
+    for (const c2 of s2.channels) {
+      const value = stableBaseline(
+        this.history.get(c2.channel) ?? [],
+        s2.connection_generation
+      );
+      if (value !== null && freshMeasurement(c2.watts, s2.connection_generation))
+        this.baseline.set(c2.channel, { value, sample_id: c2.watts.sample_id });
+    }
+    this.stage = this.baseline.size ? "switch" : "idle";
+    this.selected = [];
+  }
+  reading(m2, unit) {
+    return this.snapshot?.connected && freshMeasurement(m2, this.generation) ? `${m2.value.toFixed(2)} ${unit}` : "Unavailable / stale";
+  }
+  render() {
+    const s2 = this.snapshot;
+    const changes = s2?.connected ? rankChanges(this.baseline, s2.channels, s2.connection_generation) : [];
+    const rows = Array.from(
+      { length: Math.min(42, Math.max(6, this.ctCount)) },
+      (_2, i4) => {
+        const channel = i4 + 1, c2 = s2?.channels.find((c22) => c22.channel === channel);
+        return {
+          channel,
+          c: c2,
+          delta: changes.find((x2) => x2.channel === channel)?.delta
+        };
+      }
+    );
+    if (this.sort === "power")
+      rows.sort(
+        (a2, b2) => Math.abs(b2.c?.watts?.value ?? 0) - Math.abs(a2.c?.watts?.value ?? 0)
+      );
+    if (this.sort === "change")
+      rows.sort((a2, b2) => Math.abs(b2.delta ?? 0) - Math.abs(a2.delta ?? 0));
+    const ready = !!s2?.connected && s2.channels.some(
+      (c2) => freshMeasurement(c2.watts, s2.connection_generation) && stableBaseline(
+        this.history.get(c2.channel) ?? [],
+        s2.connection_generation
+      ) !== null
+    );
+    return b`<section aria-labelledby="live-heading">
+      <h2 id="live-heading">Live circuit identification</h2>
+      <p>
+        Readings follow the meter's normal reporting cadence. Names are saved to
+        the draft only after your confirmation.
+      </p>
+      ${this.error || !s2?.connected ? b`<p class="warning" role="status">
+            ${this.error || (s2 ? "Meter offline." : "Connecting to meter…")}
+            ${this.error || s2 ? b`<button data-retry-readings
+              @click=${() => this.dispatchEvent(new CustomEvent("retry-readings"))}
+            >Retry connection</button>` : ""}
+          </p>` : ""}
+      <div data-guided>
+        <h3>Identify a circuit</h3>
+        <p>
+          Keep loads steady for three fresh samples, then capture a stable
+          baseline.
+        </p>
+        <button
+          data-capture
+          ?disabled=${!ready || Boolean(this.error)}
+          @click=${() => this.capture()}
+        >
+          Capture stable baseline
+        </button>
+        ${this.stage === "switch" ? b`<p role="status">
+                Baseline captured for ${this.baseline.size} CTs. Switch the
+                appliance on or off, then wait for a fresh meter sample.
+              </p>
+              <p class="warning" role="status">
+                ${changes.length === 0 ? "Waiting for a new measurement." : Math.abs(changes[0].delta) < 10 ? "Ambiguous: no clear load change yet." : changes.length > 1 && Math.abs(changes[1].delta) >= Math.abs(changes[0].delta) * 0.8 ? "Ambiguous: multiple CTs changed similarly; inspect a possible two-pole load or other active appliances." : "Largest change highlighted by ranking; confirm the circuit yourself."}
+              </p>
+              <p>
+                Ranked changes are suggestions; other loads can change at the
+                same time. Similar changes on two CTs may be a two-pole circuit.
+                Confirm each channel yourself.
+              </p>
+              ${changes.length ? b`<div class="cards">
+                    ${changes.map(
+      (c2) => b`<label
+                          ><input
+                            type="checkbox"
+                            ?disabled=${this.selected.length >= 2 && !this.selected.includes(c2.channel)}
+                            .checked=${this.selected.includes(c2.channel)}
+                            @change=${(e2) => {
+        const checked = e2.target.checked;
+        if (!checked)
+          this.selected = this.selected.filter(
+            (n3) => n3 !== c2.channel
+          );
+        else if (this.selected.length < 2)
+          this.selected = [...this.selected, c2.channel];
+      }}
+                          />CT${c2.channel}: ${c2.delta.toFixed(2)} W
+                          change</label
+                        >`
+    )}
+                  </div>` : b`<p role="status">
+                    Waiting for fresh post-switch samples. The result may be
+                    ambiguous.
+                  </p>`}
+              <p role="status">
+                ${this.selected.length === 2 ? "Two CTs selected. Deselect one to choose a different channel." : `${this.selected.length} of 2 CTs selected.`}
+              </p>
+              <label
+                >Circuit name
+                <input
+                  .value=${this.name}
+                  @input=${(e2) => {
+      this.name = e2.target.value;
+    }}
+              /></label>
+              <p>
+                For two selected CTs, the draft uses this name with L1 / L2
+                labels. No channels are selected automatically.
+              </p>
+              <button
+                ?disabled=${Boolean(this.error) || !this.writable || !s2?.connected || !this.selected.length || this.selected.length > 2 || !this.name.trim() || this.selected.some(
+      (c2) => !changes.some((x2) => x2.channel === c2)
+    )}
+                @click=${() => this.dispatchEvent(
+      new CustomEvent("confirm-circuits", {
+        detail: {
+          channels: this.selected,
+          name: this.name.trim()
+        },
+        bubbles: true,
+        composed: true
+      })
+    )}
+              >
+                Confirm selected channels and name
+              </button>` : ""}
+      </div>
+      <label
+        >Sort circuits
+        <select
+          .value=${this.sort}
+          @change=${(e2) => {
+      this.sort = e2.target.value;
+    }}
+        >
+          <option value="ct">CT number</option>
+          <option value="power">Power</option>
+          <option value="change">Biggest change</option>
+        </select></label
+      >
+      <p id="overview-hint">
+        All circuits are listed below. On small screens, scroll the table
+        horizontally for all measurements.
+      </p>
+      <div
+        class="overview"
+        role="region"
+        aria-label="Live circuit overview"
+        aria-describedby="overview-hint"
+        tabindex="0"
+      >
+        <table>
+          <caption>
+            All circuits · ${s2?.connected ? "Connected" : "Offline"}
+          </caption>
+          <thead>
+            <tr>
+              <th>CT / location</th>
+              <th>Name</th>
+              <th>Power</th>
+              <th>Current</th>
+              <th>Freshness</th>
+              <th>Change</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(
+      ({ channel, c: c2, delta }) => b`<tr>
+                  <td>
+                    CT${channel} ·
+                    ${channel <= 6 ? "Main Board" : `Add-on ${Math.floor((channel - 1) / 6)}`}
+                    · position ${(channel - 1) % 6 + 1}
+                  </td>
+                  <td>
+                    ${this.inventory?.channels.find(
+        (x2) => x2.channel === channel
+      )?.name || "Unnamed circuit"}
+                  </td>
+                  <td>${this.reading(c2?.watts, "W")}</td>
+                  <td>${this.reading(c2?.amps, "A")}</td>
+                  <td>
+                    ${c2?.watts ? `${Math.floor(c2.watts.age_seconds)}s old${freshMeasurement(c2.watts, this.generation) ? "" : " · stale"}` : "No sample"}
+                  </td>
+                  <td>
+                    ${delta === void 0 ? "—" : `${delta > 0 ? "+" : ""}${delta.toFixed(2)} W`}
+                  </td>
+                </tr>`
+    )}
+          </tbody>
+        </table>
+      </div>
+      <button
+        @click=${() => this.dispatchEvent(
+      new CustomEvent("back", { bubbles: true, composed: true })
+    )}
+      >
+        Back
+      </button>
+    </section>`;
+  }
+}
+customElements.define("csem-live-readings", LiveReadings);
+const readings = (s2) => new Map([
+  ...s2.channels.map(
+    (c2) => [`current:${c2.channel}`, c2.amps]
+  ),
+  ...s2.voltage_references.map(
+    (v2) => [`voltage:${v2.reference_id}`, v2.volts]
+  )
+]);
+class CalibrationLiveTracker {
+  constructor() {
+    this.generation = -1;
+    this.device = "";
+    this.fences = /* @__PURE__ */ new Map();
+    this.histories = /* @__PURE__ */ new Map();
+    this.receivedAt = /* @__PURE__ */ new WeakMap();
+  }
+  clear() {
+    this.generation = -1;
+    this.device = "";
+    this.fences.clear();
+    this.histories.clear();
+  }
+  observe(snapshot) {
+    if (snapshot.device_id !== this.device || snapshot.connection_generation !== this.generation) {
+      this.clear();
+      this.generation = snapshot.connection_generation;
+      this.device = snapshot.device_id;
+    }
+    if (!snapshot.connected) return;
+    for (const [key, m2] of readings(snapshot)) {
+      if (!freshMeasurement(m2, snapshot.connection_generation)) continue;
+      if (!this.receivedAt.has(m2)) this.receivedAt.set(m2, performance.now());
+      const h2 = this.histories.get(key) ?? [];
+      if (h2.at(-1)?.sample_id !== m2.sample_id)
+        this.histories.set(key, [...h2, m2].slice(-6));
+    }
+  }
+  /** Call after the calibration request resolves, with the latest subscription snapshot. */
+  markCompleted(key, snapshot) {
+    if (!snapshot) return;
+    this.observe(snapshot);
+    this.fences.set(key, {
+      generation: snapshot.connection_generation,
+      sample: readings(snapshot).get(key)?.sample_id,
+      completedAt: performance.now()
+    });
+  }
+  markVoltageCompleted(groupKeys2, snapshot) {
+    if (!snapshot) return;
+    for (const v2 of snapshot.voltage_references) {
+      if (v2.group_key && groupKeys2.includes(v2.group_key))
+        this.markCompleted(`voltage:${v2.reference_id}`, snapshot);
+    }
+  }
+  postRun(key, snapshot) {
+    if (!snapshot?.connected) return void 0;
+    const fence = this.fences.get(key), m2 = readings(snapshot).get(key);
+    return fence && fence.generation === snapshot.connection_generation && freshMeasurement(m2, snapshot.connection_generation) && m2.sample_id !== fence.sample && m2.age_seconds * 1e3 <= (this.receivedAt.get(m2) ?? performance.now()) - fence.completedAt ? m2 : void 0;
+  }
+  trend(key) {
+    return this.histories.get(key)?.map((m2) => m2.value) ?? [];
+  }
+}
+function buildCalibrationVisual(input) {
+  const { snapshot, tracker } = input;
+  const generation = snapshot?.connection_generation ?? -1;
+  const live = snapshot ? readings(snapshot) : /* @__PURE__ */ new Map();
+  const group = (index) => {
+    const board = Math.floor(index / 2);
+    return board === 0 ? `main_${index % 2 + 1}` : `addon${board}_${index % 2 + 1}`;
+  };
+  const boardLabel2 = (index) => index === 0 ? "Main Board" : `Add-on ${index}`;
+  const targets = input.target === "current" ? Array.from({ length: input.ctCount }, (_2, i4) => ({
+    key: `current:${i4 + 1}`,
+    label: `${boardLabel2(Math.floor(i4 / 6))} · CT${i4 + 1}`,
+    reference: input.currentReferences?.get(i4 + 1) ?? null,
+    results: [input.results.get(`current:${i4 + 1}`)].filter(
+      (r2) => !!r2
+    ),
+    channel: i4 + 1
+  })) : (input.voltageReferences ?? []).map((v2) => ({
+    key: `voltage:${v2.reference_id}`,
+    label: v2.label,
+    reference: input.voltageValues?.get(v2.reference_id) ?? null,
+    results: v2.group_keys.flatMap((g2) => {
+      const r2 = input.results.get(`voltage:${g2}`);
+      return r2 ? [r2] : [];
+    }),
+    channel: 0
+  }));
+  const state = (key, results) => input.skipped?.has(key) ? "skipped" : input.unchanged?.has(key) ? "unchanged" : results.some(
+    (r2) => r2.state !== "applied_pending_restart_verification"
+  ) ? "failed" : results.length ? input.verified?.has(key) || input.target === "voltage" && results.every((r2) => input.verified?.has(`voltage:${r2.group_key}`)) ? "calibrated" : "pending verification" : "remaining";
+  const measurements = targets.map((t2) => {
+    const reference = input.voltageReferences?.find(
+      (v2) => `voltage:${v2.reference_id}` === t2.key
+    );
+    const source = snapshot?.voltage_references.find(
+      (v2) => v2.group_key !== void 0 && reference?.group_keys.includes(v2.group_key) && v2.phase === "A"
+    );
+    const r2 = input.target === "voltage" ? t2.results.find((r22) => r22.group_key === source?.group_key) : t2.results[0];
+    const index = input.target === "current" ? r2?.changed_channels.indexOf(t2.channel) ?? -1 : source ? 0 : -1;
+    const sampleKey = input.target === "voltage" && source ? `voltage:${source.reference_id}` : t2.key;
+    return {
+      label: t2.label,
+      unit: input.target === "current" ? "A" : "V",
+      live: live.get(sampleKey) ?? null,
+      reference: t2.reference,
+      ...r2 && index >= 0 ? { before: r2.before_values[index], predicted: r2.after_values[index] } : {},
+      ...tracker.postRun(sampleKey, snapshot) ? { postRun: tracker.postRun(sampleKey, snapshot) } : {},
+      trend: tracker.trend(sampleKey)
+    };
+  });
+  const progress = input.target === "current" ? targets.map((t2) => ({ label: t2.label, state: state(t2.key, t2.results) })) : Array.from({ length: Math.ceil(input.ctCount / 3) }, (_2, i4) => {
+    const key = group(i4), r2 = input.results.get(`voltage:${key}`);
+    const reference = input.voltageReferences?.find(
+      (v2) => v2.group_keys.includes(key)
+    );
+    return {
+      label: `${boardLabel2(Math.floor(i4 / 2))} · voltage group ${i4 % 2 + 1}${reference ? ` · ${reference.label}` : ""}`,
+      state: state(
+        `voltage:${reference?.reference_id ?? key}`,
+        r2 ? [r2] : []
+      )
+    };
+  });
+  return {
+    connectionGeneration: generation,
+    connected: snapshot?.connected ?? false,
+    measurements,
+    progress
+  };
+}
+function visualCalibration(context) {
+  if (!context) return A;
+  const number2 = (v2, u2) => v2 === void 0 || v2 === null || !Number.isFinite(v2) ? "Unavailable" : `${v2.toFixed(2)} ${u2}`;
+  const fresh = (m2) => !!m2 && context.connected && !m2.stale && m2.connection_generation === context.connectionGeneration;
+  return b`<section
+    class="measurement-evidence"
+    aria-label="Live calibration comparison"
+  >
+    ${context.measurements?.length ? b`<h3>Live measurement comparison</h3>` : A}
+    ${context.measurements?.length && !context.connected ? b`<p role="status">
+          Meter offline. Fresh measurements unavailable.
+        </p>` : A}${context.measurements?.map((m2) => {
+    const available = fresh(m2.live), delta = available && m2.reference !== null ? m2.live.value - m2.reference : null;
+    return b`<article>
+        <h4>${m2.label}</h4>
+        <dl>
+          <div>
+            <dt>Live measured</dt>
+            <dd>
+              ${available ? number2(m2.live.value, m2.unit) : "Unavailable / stale"}
+            </dd>
+          </div>
+          <div>
+            <dt>Trusted reference</dt>
+            <dd>${number2(m2.reference, m2.unit)}</dd>
+          </div>
+          <div>
+            <dt>Difference</dt>
+            <dd>
+              ${delta === null ? "Unavailable" : `${number2(delta, m2.unit)}${m2.reference ? ` (${(delta / m2.reference * 100).toFixed(2)}%)` : ""}`}
+            </dd>
+          </div>
+          <div>
+            <dt>Stability trend · oldest to newest</dt>
+            <dd>
+              ${m2.trend?.length ? m2.trend.map((v2) => number2(v2, m2.unit)).join(" → ") : "Waiting for fresh samples"}
+            </dd>
+          </div>
+          <div>
+            <dt>Before calibration</dt>
+            <dd>${number2(m2.before, m2.unit)}</dd>
+          </div>
+          <div>
+            <dt>Predicted from gain change</dt>
+            <dd>${number2(m2.predicted, m2.unit)}</dd>
+          </div>
+          <div>
+            <dt>Measured after run</dt>
+            <dd>
+              ${fresh(m2.postRun) ? number2(m2.postRun.value, m2.unit) : "Not verified by a fresh post-run sample"}
+            </dd>
+          </div>
+        </dl>
+      </article>`;
+  })}${context.progress?.length ? b`<details><summary>Calibration across boards ·
+            ${context.progress.filter((p2) => p2.state === "remaining").length}
+            remaining ·
+            ${context.progress.filter((p2) => p2.state === "pending verification").length}
+            pending verification
+          </summary>
+          <ul>
+            ${context.progress.map(
+    (p2) => b`<li>${p2.label}: ${p2.state}</li>`
+  )}
+          </ul></details>` : A}
+  </section>`;
+}
+const retryDelays = [2e3, 5e3, 15e3];
+class ReadingsFeed {
+  constructor(update) {
+    this.update = update;
+    this.tracker = new CalibrationLiveTracker();
+    this.snapshot = null;
+    this.error = "";
+    this.device = null;
+    this.scope = 0;
+    this.autoRetry = false;
+    this.generation = -1;
+  }
+  stop() {
+    ++this.scope;
+    this.device = null;
+    this.snapshot = null;
+    this.error = "";
+    this.generation = -1;
+    window.clearTimeout(this.timer);
+    window.clearTimeout(this.retryTimer);
+    this.retryTimer = void 0;
+    this.tracker.clear();
+    try {
+      this.unsubscribe?.();
+    } catch {
+    }
+    delete this.unsubscribe;
+  }
+  sync(api, device2, autoRetry) {
+    if (device2 === this.device && api && autoRetry === this.autoRetry) return;
+    if (!api || !device2) return this.stop();
+    this.start(api, device2, autoRetry, 0);
+  }
+  start(api, device2, autoRetry, attempt) {
+    this.stop();
+    this.autoRetry = autoRetry;
+    this.device = device2;
+    const current = this.scope;
+    const retry = () => {
+      const delay = retryDelays[attempt];
+      if (!autoRetry || delay === void 0 || this.retryTimer !== void 0) return;
+      this.retryTimer = window.setTimeout(() => {
+        if (this.scope !== current) return;
+        this.start(api, device2, true, attempt + 1);
+        this.update();
+      }, delay);
+    };
+    const stale = () => {
+      if (this.scope !== current) return;
+      this.error = "Readings interrupted.";
+      this.snapshot = null;
+      this.tracker.clear();
+      retry();
+      this.update();
+    };
+    this.timer = window.setTimeout(stale, 8e3);
+    void api.subscribeMeterReadings(device2, (value) => {
+      if (this.scope !== current || value.device_id !== device2 || value.connection_generation < this.generation) return;
+      this.generation = value.connection_generation;
+      this.error = "";
+      this.snapshot = value;
+      if (value.connected) {
+        window.clearTimeout(this.retryTimer);
+        this.retryTimer = void 0;
+        attempt = 0;
+        this.tracker.observe(value);
+      } else {
+        this.tracker.clear();
+        retry();
+      }
+      window.clearTimeout(this.timer);
+      this.timer = window.setTimeout(stale, 5e3);
+      this.update();
+    }).then((unsubscribe) => {
+      if (this.scope !== current) unsubscribe();
+      else this.unsubscribe = unsubscribe;
+    }).catch(() => {
+      if (this.scope !== current) return;
+      window.clearTimeout(this.timer);
+      this.error = "Readings unavailable.";
+      this.snapshot = null;
+      this.tracker.clear();
+      retry();
+      this.update();
+    });
+  }
+}
+function calibrationPlanStep(selected, choose, back, runtimeOnly, busy, proceed = () => void 0, visual) {
   return b`<section class="step-content" aria-labelledby="calibration-plan-heading" aria-busy=${busy ? "true" : "false"}>
-    <h2 id="calibration-plan-heading">Choose calibration</h2>
+    <h2 id="calibration-plan-heading">Choose calibration</h2>${visualCalibration(visual)}
     <p>Choose whether to keep existing calibration or calibrate selected measurements.</p>
     ${runtimeOnly ? b`<section class="info-band" aria-label="Runtime-only capabilities">
       <strong>Meter connected to Home Assistant.</strong>
@@ -2257,8 +3371,8 @@ function confirmTotalOutputRemoval(label, published, enabled) {
   );
 }
 const range = (channels) => channels.length ? `CT${channels[0]}–CT${channels.at(-1)}` : "No CTs";
-function defaultTotalsSection(configuration, totals, readable, writable, update, graphState = "ready", reasonCodes = [], existingConfiguration = null) {
-  if (!readable) return b`<section class="default-totals" aria-labelledby="default-totals-heading"><h2 id="default-totals-heading">Default meter totals</h2><p class="info-band" role="status">Native default totals are unavailable for this configuration.</p></section>`;
+function defaultTotalsSection(configuration, totals, readable2, writable, update, graphState = "ready", reasonCodes = [], existingConfiguration = null) {
+  if (!readable2) return b`<section class="default-totals" aria-labelledby="default-totals-heading"><h2 id="default-totals-heading">Default meter totals</h2><p class="info-band" role="status">Native default totals are unavailable for this configuration.</p></section>`;
   const custom = totals.native_sources.filter((source) => reasonCodes.includes(`native_total_custom_formula:${source.source_id}`));
   const overall = totals.native_sources.find((source) => source.source_id === "overall" && !custom.includes(source));
   const boards = totals.native_sources.filter((source) => source.source_id !== "overall");
@@ -2696,38 +3810,240 @@ function ctInventoryStep(data, actions) {
     impact = null,
     blockedReason = ""
   } = data;
-  const { setBoard, update, back, review, updateConfiguration = () => void 0, disableChannel = () => void 0, setLabelOnly, skip } = actions;
+  const {
+    setBoard,
+    update,
+    back,
+    review,
+    updateConfiguration = () => void 0,
+    disableChannel = () => void 0,
+    setLabelOnly,
+    skip
+  } = actions;
   const boardCount = Math.ceil(inventory.channels.length / 6);
-  const rows = inventory.channels.filter((channel) => channel.address.board_index === board).slice(0, 8);
-  const referenceByGroup = new Map(configuration?.meter.voltage_references.flatMap((reference) => reference.group_keys.map((group) => [group, reference])) ?? []);
+  const search = data.editor?.search.trim().toLowerCase() ?? "";
+  const rows = inventory.channels.filter(
+    (channel) => channel.address.board_index === board && (!search || `${channel.channel} ct${channel.channel} ${drafts.get(channel.channel)?.name ?? channel.name}`.toLowerCase().includes(search))
+  ).slice(0, 8);
+  const referenceByGroup = new Map(
+    configuration?.meter.voltage_references.flatMap(
+      (reference) => reference.group_keys.map((group) => [group, reference])
+    ) ?? []
+  );
   const preserveNamedAutomaticDraft = configuration?.automatic_totals.some((item) => item.name !== void 0) === true;
   const patchChannel = (channel, patch) => configuration && updateConfiguration({
     ...configuration,
-    channels: configuration.channels.map((item) => item.channel === channel ? { ...item, ...patch } : item)
+    channels: configuration.channels.map(
+      (item) => item.channel === channel ? { ...item, ...patch } : item
+    )
   });
-  return b`
-    <section class="step-content ct-step" aria-labelledby="step-heading">
-      ${meterInventory && !labelOnly ? b`<div class="graph-status"><details><summary>Measurement details</summary>${impact ? b`<p>${impact.enabled_channel_count} enabled channels; ${impact.numeric_entity_count + impact.text_entity_count} ${meterInventory.totals.migration.native_visibility_resolved ? "Helper-managed measurements" : "confirmed Helper-managed measurements (incomplete: native visibility unresolved)"} (${impact.numeric_entity_count} numeric, ${impact.text_entity_count} text), ${impact.energy_entity_count} energy; ${impact.public_total_entity_count} public total entities; ${impact.internal_total_sensor_count} internal total sensors; approximately ${impact.approximate_publications_per_second.toFixed(1)} publications/sec.</p>` : b`<p role="status">${nativeGraphState === "pending" ? "Updating total graph and counts…" : "Total graph unavailable: correct the draft before reviewing counts."}</p>`}</details></div>` : A}
-      ${impact && impact.numeric_entity_count + impact.text_entity_count >= 100 && !labelOnly ? b`<p class="warning-band" role="status">Warning: high entity count. Review enabled measurements if Home Assistant becomes slow.</p>` : A}
-      ${setLabelOnly ? b`<fieldset class="name-mode" ?disabled=${busy}><legend>Edit target</legend><label><input type="radio" name="name-mode" .checked=${!labelOnly} @change=${() => setLabelOnly(false)}>Meter configuration</label><label><input type="radio" name="name-mode" .checked=${labelOnly} @change=${() => setLabelOnly(true)}>Home Assistant names only</label></fieldset>` : A}
-      ${labelOnly ? A : b`<p class="info-band">CT numbering starts at the top-left connector on each board and continues counterclockwise, then continues upward through the board stack. A circuit's voltage reference is determined by the physical voltage setup and cannot be changed in software.</p>
-      <p class="warning-band" role="note"><strong>Physical work required:</strong> CT wiring and panel changes must be performed safely; the helper cannot verify them.</p>`}
-      <div class="board-tabs" role="tablist" aria-label="Meter boards" aria-orientation="horizontal">
-        ${Array.from({ length: boardCount }, (_2, index) => b`
-          <button ?disabled=${busy} role="tab" id=${`board-tab-${index}`} data-board-tab=${index} aria-selected=${index === board}
-            aria-controls="board-panel" tabindex=${index === board ? "0" : "-1"}
-            @keydown=${(event) => moveTab(event, index)}
-            @click=${() => setBoard(index)}>${index === 0 ? "Main Board" : `Add-on ${index}`}</button>
-        `)}
-      </div>
-      <p>${labelOnly ? "Edit the names shown in Home Assistant." : "Choose a CT model for each used circuit. Reporting range is set automatically."}</p>
-      <div id="board-panel" role="tabpanel" aria-labelledby=${`board-tab-${board}`}>
-      <div class=${`ct-table${labelOnly ? " ct-names-only" : ""}`} role="table" aria-rowcount=${inventory.channels.length + 1}>
-        <div class="ct-header" role="row" aria-rowindex="1">
-          <span role="columnheader">CT</span>${labelOnly ? b`<span role="columnheader">Home Assistant name</span>` : b`<span role="columnheader">Used</span><span role="columnheader">Circuit name</span><span role="columnheader">Circuit type</span><span role="columnheader">CT model / rating</span><span role="columnheader">Range status</span>`}
+  if (data.totalsOnly)
+    return b`<section class="step-content totals-screen">
+      <h2>Optional totals</h2>
+      <p>
+        Combine CT readings for whole-home monitoring, a circuit, two-pole load,
+        solar, subpanel, or a custom total. Review each formula and overlapping
+        sources below.
+      </p>
+      <nav class="total-goals" aria-label="Choose total goal">
+        ${[
+      ["Whole home", "grid"],
+      ["Circuit", "branch"],
+      ["Two pole", "two_pole"],
+      ["Solar", "solar"],
+      ["Subpanel", "subpanel"],
+      ["Custom", "custom"]
+    ].map(
+      ([goal, role]) => b`<button
+              class="secondary"
+              ?disabled=${!managedTotals || !configuration}
+              @click=${async (event) => {
+        if (!configuration || !managedTotals) return;
+        const root = event.currentTarget.getRootNode();
+        const ids = new Set(
+          configuration.aggregates.map((item) => item.aggregate_id)
+        );
+        let number2 = 1;
+        while (ids.has(`aggregate-${number2}`)) number2++;
+        updateConfiguration({
+          ...configuration,
+          aggregates: [
+            ...configuration.aggregates,
+            {
+              aggregate_id: `aggregate-${number2}`,
+              name: `${goal} total ${number2}`,
+              role,
+              sources: [],
+              measurement_method: role === "two_pole" ? "two_ct_sum" : "direct",
+              energy_mode: role === "solar" ? "generation" : role === "grid" && configuration.channels.some(
+                (channel) => channel.enabled && channel.role === "solar"
+              ) ? "bidirectional" : "consumption",
+              outputs: { watts: true, amps: false, kwh: true },
+              origin: "advanced"
+            }
+          ]
+        });
+        await Promise.resolve();
+        const input = root.querySelector(
+          `[aria-label="aggregate-${number2} aggregate name"]`
+        );
+        const details = input?.closest("details");
+        if (details) details.open = true;
+        input?.focus();
+        input?.scrollIntoView?.({ block: "center" });
+      }}
+            >
+              Add ${goal.toLowerCase()} total
+            </button>`
+    )}
+      </nav>
+      ${configuration && meterInventory ? totalsMigrationReview(meterInventory, updateConfiguration, nativePreview, freshTotals) : A}
+      ${configuration && totals ? defaultTotalsSection(configuration, totals, nativeTotalsReadable, nativeTotalsWritable, updateConfiguration, nativeGraphState, meterInventory?.capabilities.reason_codes, existingConfiguration) : A}
+      ${configuration && totals ? automaticTotalsSection(configuration, freshTotals || preserveNamedAutomaticDraft ? totals : null, automaticTotalsWritable, updateConfiguration, existingConfiguration) : A}
+      ${configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : A}
+      <footer class="action-footer">
+        <div class="totals-validation" role="status">
+          ${ctDraftBlockedReason(inventory, drafts, false, existingConfiguration) || (data.editor?.validationState === "failed" ? data.editor.validationError || "Total graph validation failed." : data.editor?.validationState === "pending" || nativeGraphState === "pending" ? "Checking total formulas…" : !continueAllowed ? blockedReason || "Complete the total sources and measurement method below before reviewing." : data.editor?.hasEdits ? "Draft changes are ready to review." : "Totals are optional. Return when finished.")}
         </div>
-        <div class="ct-window" aria-label="Current transformers">
-          ${rows.map((channel) => {
+        ${!draftsAreValid(inventory, drafts, false, existingConfiguration) ? b`<button
+                class="secondary"
+                @click=${() => {
+      const channel = Number(
+        ctDraftBlockedReason(
+          inventory,
+          drafts,
+          false,
+          existingConfiguration
+        ).match(/^CT(\d+)/)?.[1]
+      );
+      if (channel) actions.fixChannel?.(channel);
+    }}
+              >
+                Fix
+                ${ctDraftBlockedReason(inventory, drafts, false, existingConfiguration).match(/^CT\d+/)?.[0] ?? "circuit"}
+              </button>` : A}
+        ${data.editor?.validationState === "failed" ? b`<button class="secondary" @click=${actions.retryValidation}>Retry validation</button>` : A}
+        <button class="secondary" @click=${back}>
+          ${data.totalsFromHome ? "Back to meter" : "Back to circuits"}
+        </button>
+        ${data.editor?.hasEdits ? b`<button class="primary" data-action="continue" ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, false, existingConfiguration)} @click=${review}>${busy ? busyLabel : "Review configuration changes"}</button>` : A}
+      </footer>
+    </section>`;
+  return b`
+    <section
+      class=${`step-content ct-step${data.editor ? " compact-editor" : ""}`}
+      aria-labelledby="step-heading"
+    >
+
+      ${setLabelOnly ? b`<fieldset class="name-mode" ?disabled=${busy}>
+              <legend>Edit target</legend>
+              <label
+                ><input
+                  type="radio"
+                  name="name-mode"
+                  .checked=${!labelOnly}
+                  @change=${() => setLabelOnly(false)}
+                />Meter configuration</label
+              ><label
+                ><input
+                  type="radio"
+                  name="name-mode"
+                  .checked=${labelOnly}
+                  @change=${() => setLabelOnly(true)}
+                />Home Assistant names only</label
+              >
+            </fieldset>` : A}
+      ${data.editor ? editorToolbar(data, actions) : A}
+      <div class="editor-guides">
+      ${labelOnly ? A : b`<details class="editor-safety" ?open=${!data.editor}>
+              <summary>CT wiring safety</summary>
+              <p class="info-band">
+                CT numbering starts at the top-left connector on each board and
+                continues counterclockwise, then continues upward through the
+                board stack. A circuit's voltage reference is determined by the
+                physical voltage setup and cannot be changed in software.
+              </p>
+              <p class="warning-band" role="note">
+                <strong>Physical work required:</strong> CT wiring and panel
+                changes must be performed safely; the helper cannot verify them.
+              </p>
+            </details>`}
+      ${data.editor && !labelOnly ? b`<details class="ct-board-map">
+              <summary>CT connector map</summary>
+              <p>
+                Component side facing you, ESP32 3.3 V corner at the top-left;
+                AC input at the bottom. Left side top to bottom:
+                CT${board * 6 + 1}, CT${board * 6 + 2}, CT${board * 6 + 3};
+                right side top to bottom: CT${board * 6 + 6},
+                CT${board * 6 + 5}, CT${board * 6 + 4}.
+              </p>
+              <div
+                class="physical-ct-ports"
+                aria-label="Physical CT connector map"
+              >
+                ${[1, 6, 2, 5, 3, 4].map((port) => b`<button class="secondary" @click=${() => actions.fixChannel?.(board * 6 + port, "name")}>CT${board * 6 + port}</button>`)}
+              </div>
+              <small
+                ><a
+                  href="https://github.com/CircuitSetup/Expandable-6-Channel-ESP32-Energy-Meter/blob/master/Images/6-channel_diagram.png"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  >CircuitSetup connector diagram</a
+                ></small
+              >
+            </details>` : A}
+      </div>
+      <div
+        class="board-tabs"
+        role="tablist"
+        aria-label="Meter boards"
+        aria-orientation="horizontal"
+      >
+        ${Array.from(
+    { length: boardCount },
+    (_2, index) => b`
+            <button
+              ?disabled=${busy}
+              role="tab"
+              id=${`board-tab-${index}`}
+              data-board-tab=${index}
+              aria-selected=${index === board}
+              aria-controls="board-panel"
+              tabindex=${index === board ? "0" : "-1"}
+              @keydown=${(event) => moveTab(event, index)}
+              @click=${() => setBoard(index)}
+            >
+              ${index === 0 ? "Main Board" : `Add-on ${index}`} ·
+              CT${index * 6 + 1}–${Math.min(index * 6 + 6, inventory.channels.length)}${data.editor ? ` · ${inventory.channels.filter(
+      (channel) => channel.address.board_index === index && (!drafts.get(channel.channel) || Boolean(checkName(drafts.get(channel.channel).name)) || !labelOnly && !validDraft(
+        inventory,
+        drafts.get(channel.channel),
+        existingConfiguration?.channels.find(
+          (item) => item.channel === channel.channel
+        )
+      ))
+    ).length} incomplete` : ""}
+            </button>
+          `
+  )}
+      </div>
+
+      <div
+        id="board-panel"
+        role="tabpanel"
+        aria-labelledby=${`board-tab-${board}`}
+      >
+        <div
+          class=${`ct-table${labelOnly ? " ct-names-only" : ""}`}
+          role="table"
+          aria-rowcount=${inventory.channels.length + 1}
+        >
+          <div class="ct-header" role="row" aria-rowindex="1">
+            <span role="columnheader">CT</span
+            >${labelOnly ? b`<span role="columnheader">Home Assistant name</span>` : b`<span role="columnheader">Used</span><span role="columnheader">Circuit name</span><span role="columnheader">Circuit type</span><span role="columnheader">CT model / rating</span><span role="columnheader">Range status</span>`}
+          </div>
+          <div class="ct-window" aria-label="Current transformers">
+            ${rows.map((channel) => {
     const draft = drafts.get(channel.channel) ?? {
       name: channel.name,
       modelId: channel.selected_model_id ?? "",
@@ -2735,156 +4051,539 @@ function ctInventoryStep(data, actions) {
       burdenAcknowledged: false,
       expanded: false
     };
-    const preset = inventory.catalog.presets.find((item) => item.model_id === draft.modelId);
-    const gain = resultingGain(preset, draft.multiplier, draft.modelId === "custom" ? draft.customGainCt : void 0);
-    const existing = existingConfiguration?.channels.find((item) => item.channel === channel.channel);
+    const preset = inventory.catalog.presets.find(
+      (item) => item.model_id === draft.modelId
+    );
+    const gain = resultingGain(
+      preset,
+      draft.multiplier,
+      draft.modelId === "custom" ? draft.customGainCt : void 0
+    );
+    const existing = existingConfiguration?.channels.find(
+      (item) => item.channel === channel.channel
+    );
     const retained = keepsExistingCtSettings(draft, existing);
     const recommendation = preset ? recommendedReportingMultiplier(preset.rated_current_a) : null;
     const effectiveRange = draft.multiplier * 65.535;
-    const circuit = configuration?.channels.find((item) => item.channel === channel.channel);
-    const reference = referenceByGroup.get(`${channel.address.board_index === 0 ? "main" : `addon${channel.address.board_index}`}_${channel.address.group_index + 1}`);
-    if (labelOnly) return b`<div class="ct-row ct-name-row" data-ct-row role="row" aria-rowindex=${channel.channel + 1} aria-label=${`CT${channel.channel}`}>
-              <strong role="cell">CT${channel.channel}</strong><label role="cell"><span class="mobile-label">Home Assistant name</span><input aria-label=${`CT${channel.channel} name`} .value=${l(draft.name)} @input=${(event) => update(channel.channel, { name: event.target.value })} /></label></div>`;
-    if (circuit && !circuit.enabled) return b`<div class="ct-row ct-unused-row" data-ct-row role="row" aria-rowindex=${channel.channel + 1} aria-label=${`CT${channel.channel}`}>
-              <strong role="cell">CT${channel.channel}</strong><label role="cell" class="check-row"><input type="checkbox" aria-label=${`CT${channel.channel} used`} .checked=${false} @change=${() => patchChannel(channel.channel, { enabled: true, role: circuit.role === "unused" ? "branch" : circuit.role })} />Used</label>
-              <span role="cell" aria-colspan="4">${draft.name}  -  unused; saved CT settings kept.</span></div>`;
+    const circuit = configuration?.channels.find(
+      (item) => item.channel === channel.channel
+    );
+    const fieldProblem = ctDraftBlockedReason(
+      { ...inventory, channels: [channel] },
+      /* @__PURE__ */ new Map([[channel.channel, draft]]),
+      labelOnly,
+      existingConfiguration
+    );
+    const reference = referenceByGroup.get(
+      `${channel.address.board_index === 0 ? "main" : `addon${channel.address.board_index}`}_${channel.address.group_index + 1}`
+    );
+    if (labelOnly && data.editor)
+      return b`<div class="circuit-summary ct-name-summary">
+                  <strong>CT${channel.channel}</strong
+                  ><label
+                    ><input
+                      aria-label=${`CT${channel.channel} name`}
+                      aria-invalid=${Boolean(fieldProblem)}
+                      .value=${l(draft.name)}
+                      @input=${(event) => update(channel.channel, { name: event.target.value })}
+                    /><small>Home Assistant name</small>
+                    ${fieldProblem ? b`<small class="ct-field-error">${fieldProblem}</small>` : A}</label
+                  ><button
+                    class="secondary"
+                    aria-label=${`Undo CT${channel.channel}`}
+                    ?disabled=${!data.editor.dirtyChannels.includes(channel.channel)}
+                    @click=${() => actions.undoChannel?.(channel.channel)}
+                  >
+                    Undo
+                  </button>
+                </div>`;
+    if (labelOnly)
+      return b`<div
+                  class="ct-row ct-name-row"
+                  data-ct-row
+                  role="row"
+                  aria-rowindex=${channel.channel + 1}
+                  aria-label=${`CT${channel.channel}`}
+                >
+                  <strong role="cell">CT${channel.channel}</strong
+                  ><label role="cell"
+                    ><span class="mobile-label">Home Assistant name</span
+                    ><input
+                      aria-label=${`CT${channel.channel} name`}
+                      .value=${l(draft.name)}
+                      @input=${(event) => update(channel.channel, { name: event.target.value })}
+                  /></label>
+                </div>`;
+    if (!data.editor && circuit && !circuit.enabled)
+      return b`<div
+                  class="ct-row ct-unused-row"
+                  data-ct-row
+                  role="row"
+                  aria-rowindex=${channel.channel + 1}
+                  aria-label=${`CT${channel.channel}`}
+                >
+                  <strong role="cell">CT${channel.channel}</strong
+                  ><label role="cell" class="check-row"
+                    ><input
+                      type="checkbox"
+                      aria-label=${`CT${channel.channel} used`}
+                      .checked=${false}
+                      @change=${() => patchChannel(channel.channel, { enabled: true, role: circuit.role === "unused" ? "branch" : circuit.role })}
+                    />Used</label
+                  >
+                  <span role="cell" aria-colspan="4"
+                    >${draft.name} - unused; saved CT settings kept.</span
+                  >
+                </div>`;
     return b`
-              <div class="ct-row" data-ct-row data-ct-group=${channel.address.group_index} role="row" aria-rowindex=${channel.channel + 1} aria-label=${`CT${channel.channel}`}>
-                <strong class="ct-index" role="cell">CT${channel.channel}</strong>
-                ${circuit ? b`<label role="cell" class="check-row"><span class="mobile-label">Used</span><input type="checkbox" aria-label=${`CT${channel.channel} used`} .checked=${circuit.enabled}
-                  @change=${(event) => event.target.checked ? patchChannel(channel.channel, { enabled: true, role: circuit.role === "unused" ? "branch" : circuit.role }) : disableChannel(channel.channel)} /></label>` : b`<span role="cell"><span class="mobile-label">Used</span>—</span>`}
-                <label role="cell"><span class="mobile-label">Circuit name</span><input aria-label=${`CT${channel.channel} name`} .value=${l(draft.name)}
-                  @input=${(event) => update(channel.channel, { name: event.target.value })} /></label>
-                ${circuit ? b`<label role="cell"><span class="mobile-label">Circuit type</span><select aria-label=${`CT${channel.channel} role`} .value=${circuit.role} ?disabled=${!circuit.enabled}
-                  @change=${(event) => patchChannel(channel.channel, { role: event.target.value })}>
-                  ${ROLES.filter((role) => role !== "unused").map((role) => b`<option value=${role} ?selected=${role === circuit.role}>${roleLabel(role)}</option>`)}</select></label>` : b`<span role="cell"><span class="mobile-label">Role</span>—</span>`}
-                <div role="cell" class="ct-model-field"><label><span class="mobile-label">CT model / rating</span><select aria-label=${`CT${channel.channel} model`} .value=${draft.modelId} ?disabled=${labelOnly || draft.preserveExistingGain}
-                  @change=${(event) => {
+                ${data.editor ? b`<div
+                        class="circuit-summary"
+                        data-channel=${channel.channel}
+                      >
+                        <label class="ct-select"
+                          ><input
+                            type="checkbox"
+                            aria-label=${`Select CT${channel.channel}`}
+                            .checked=${data.editor.selected.includes(channel.channel)}
+                            @change=${() => actions.toggleSelection?.(channel.channel)}
+                          />CT${channel.channel}</label
+                        >
+                        <label
+                          ><input
+                            aria-label=${`CT${channel.channel} name`}
+                            aria-invalid=${Boolean(checkName(draft.name))}
+                            .value=${l(draft.name)}
+                            @input=${(event) => update(channel.channel, { name: event.target.value })}
+                          /><small
+                            >${circuit?.enabled === false ? "Unused" : "Used"} ·
+                            ${preset ? `${preset.rated_current_a} A` : draft.modelId || "Choose model"}
+                            ·
+                            ${circuit ? roleLabel(circuit.role) : "Circuit"}</small
+                          >
+                          ${fieldProblem ? b`<small class="ct-field-error" id=${`ct-error-${channel.channel}`}>${fieldProblem}</small>` : A}
+                        </label>
+                        <button
+                          class="secondary"
+                          aria-label=${`Undo CT${channel.channel}`}
+                          ?disabled=${!data.editor.dirtyChannels.includes(channel.channel)}
+                          @click=${() => actions.undoChannel?.(channel.channel)}
+                        >
+                          Undo
+                        </button>
+                        <button
+                          class="secondary"
+                          aria-label=${`Edit CT${channel.channel}`}
+                          aria-expanded=${draft.expanded}
+                          @click=${() => update(channel.channel, { expanded: !draft.expanded })}
+                        >
+                          ${draft.expanded ? "Close" : "Edit"}
+                        </button>
+                      </div>` : A}
+                <div
+                  class="circuit-expanded"
+                  ?hidden=${Boolean(data.editor && !draft.expanded)}
+                >
+                  <div
+                    class="ct-row"
+                    data-ct-row
+                    data-ct-group=${channel.address.group_index}
+                    role="row"
+                    aria-rowindex=${channel.channel + 1}
+                    aria-label=${`CT${channel.channel}`}
+                  >
+                    <strong class="ct-index" role="cell"
+                      >CT${channel.channel}</strong
+                    >
+                    ${circuit ? b`<label role="cell" class="check-row"
+                            ><span class="mobile-label">Used</span
+                            ><input
+                              type="checkbox"
+                              aria-label=${`CT${channel.channel} used`}
+                              .checked=${circuit.enabled}
+                              @change=${(event) => event.target.checked ? patchChannel(channel.channel, {
+      enabled: true,
+      role: circuit.role === "unused" ? "branch" : circuit.role
+    }) : disableChannel(channel.channel)}
+                          /></label>` : b`<span role="cell"
+                            ><span class="mobile-label">Used</span>—</span
+                          >`}
+                    <label role="cell"
+                      ><span class="mobile-label">Circuit name</span
+                      ><input
+                        aria-label=${`CT${channel.channel}${data.editor ? " detail" : ""} name`}
+                        .value=${l(draft.name)}
+                        @input=${(event) => update(channel.channel, { name: event.target.value })}
+                    /></label>
+                    ${circuit ? b`<label role="cell"
+                            ><span class="mobile-label">Circuit type</span
+                            ><select
+                              aria-label=${`CT${channel.channel} role`}
+                              .value=${circuit.role}
+                              ?disabled=${!circuit.enabled}
+                              @change=${(event) => patchChannel(channel.channel, { role: event.target.value })}
+                            >
+                              ${ROLES.filter((role) => role !== "unused").map((role) => b`<option value=${role} ?selected=${role === circuit.role}>${roleLabel(role)}</option>`)}
+                            </select></label
+                          >` : b`<span role="cell"
+                            ><span class="mobile-label">Role</span>—</span
+                          >`}
+                    <div role="cell" class="ct-model-field">
+                      <label
+                        ><span class="mobile-label">CT model / rating</span
+                        ><select
+                          aria-label=${`CT${channel.channel} model`}
+                          aria-invalid=${!draft.preserveExistingGain && !draft.modelId}
+                          aria-describedby=${fieldProblem ? `ct-error-${channel.channel}` : A}
+                          .value=${draft.modelId}
+                          ?disabled=${labelOnly || draft.preserveExistingGain}
+                          @change=${(event) => {
       const modelId = event.target.value;
-      const selectedPreset = inventory.catalog.presets.find((item) => item.model_id === modelId);
+      const selectedPreset = inventory.catalog.presets.find(
+        (item) => item.model_id === modelId
+      );
       update(channel.channel, {
         modelId,
         preserveExistingGain: false,
-        multiplier: draft.multiplierMode === "manual" ? draft.multiplier : selectedPreset ? recommendedReportingMultiplier(selectedPreset.rated_current_a) ?? draft.multiplier : draft.multiplier,
+        multiplier: draft.multiplierMode === "manual" ? draft.multiplier : selectedPreset ? recommendedReportingMultiplier(
+          selectedPreset.rated_current_a
+        ) ?? draft.multiplier : draft.multiplier,
         multiplierMode: draft.multiplierMode ?? "automatic",
         burdenAcknowledged: (existing ? existing.burden_output_acknowledged : channel.selection_verified_against_config) && modelId === channel.selected_model_id && (modelId === "custom" || selectedPreset?.requires_burden_jumper_cut === true),
         expanded: false
       });
-    }}>
-                  <option value="" ?selected=${draft.modelId === ""}>Choose model</option>
-                  ${inventory.catalog.presets.map((item) => b`<option value=${item.model_id} ?selected=${draft.modelId === item.model_id}>${item.label}</option>`)}
-                  <option value="custom" ?selected=${draft.modelId === "custom"}>Custom Gain</option>
-                </select>${preset ? b`<small>${preset.rated_current_a} A</small>` : A}<span class="sr-status" data-voltage-reference>${reference?.label || reference?.reference_id || circuit?.voltage_reference_id || "—"}</span></label>                ${!draft.preserveExistingGain && draft.modelId === "custom" ? b`<div class="ct-detail custom-fields">
-                  <label>Custom Gain <input type="number" min="1" max="65535" step="1" aria-label=${`CT${channel.channel} custom gain`}
-                    ?disabled=${labelOnly}
-                    .value=${draft.customGainCt === void 0 ? "" : String(draft.customGainCt)}
-                    @input=${(event) => update(channel.channel, { customGainCt: Number(event.target.value) })} /></label>
-                </div>` : A}
-                ${retained && !draft.burdenAcknowledged && (draft.modelId === "custom" || preset?.requires_burden_jumper_cut) ? b`<p class="info-band">Existing CT settings retained. Changing CT settings requires any applicable burden-output confirmation.</p>` : A}
-                ${!draft.preserveExistingGain && !retained && (draft.modelId === "custom" || preset?.requires_burden_jumper_cut) ? b`<div class="warning-band">
-                  <label class="check-row"><input type="checkbox" aria-label=${`CT${channel.channel} burden output acknowledgement`}
-                    ?disabled=${labelOnly}
-                    .checked=${draft.burdenAcknowledged}
-                    @change=${(event) => update(channel.channel, { burdenAcknowledged: event.target.checked })} />
-                    I checked the burden-output requirement for CT${channel.channel}</label>
-                </div>` : A}
-</div>
-                <span role="cell"><span class="mobile-label">Range status</span>${draft.preserveExistingGain ? "Existing gain kept" : recommendation === null && preset ? "Rating exceeds ×8 range" : effectiveRange < (preset?.rated_current_a ?? 0) ? `Too small: ${effectiveRange} A` : `Up to ${effectiveRange} A`}</span>
-              </div>
-              ${allowPreserveExistingGain && !channel.selection_verified_against_config && channel.raw_gain_ct > 0 ? b`<label class="check-row preserve-gain"><input type="checkbox" aria-label=${`CT${channel.channel} keep existing gain`} ?disabled=${labelOnly} .checked=${draft.preserveExistingGain === true}
-                @change=${(event) => update(channel.channel, { preserveExistingGain: event.target.checked, expanded: true })} />Keep existing gain; CT model not recorded.</label>` : A}
-              ${!draft.preserveExistingGain && preset && (recommendation === null || effectiveRange < preset.rated_current_a) ? b`<div class="warning-band" role="status">CT${channel.channel}: this selection needs a range of at least ${preset.rated_current_a} A. Continue is blocked.</div>` : A}
-              <details class="technical-details" ?open=${draft.expanded} @toggle=${(event) => update(channel.channel, { expanded: event.currentTarget.open })}><summary>Technical details</summary>
-                <dl class="ct-detail">
-                  <div><dt>Raw gain</dt><dd>${channel.raw_gain_ct}</dd></div>
-                  <div><dt>Divided gain</dt><dd>${gain ?? "—"}</dd></div>
-                  <div><dt>Voltage reference</dt><dd data-voltage-reference>${reference?.label || reference?.reference_id || circuit?.voltage_reference_id || "—"}</dd></div>
-                  <div class="ct-reporting-multiplier"><dt>Reporting multiplier</dt><dd><label class="check-row"><input type="checkbox" aria-label=${`CT${channel.channel} manual multiplier`} ?checked=${draft.multiplierMode === "manual"} ?disabled=${labelOnly || draft.preserveExistingGain}
-                    @change=${(event) => update(channel.channel, { multiplierMode: event.target.checked ? "manual" : "automatic", multiplier: event.target.checked ? draft.multiplier : recommendation ?? draft.multiplier })} /> Manual override</label>
-                    <select aria-label=${`CT${channel.channel} multiplier`} .value=${String(draft.multiplier)} ?disabled=${labelOnly || draft.preserveExistingGain || draft.multiplierMode !== "manual"}
-                      @change=${(event) => update(channel.channel, { multiplier: Number(event.target.value), multiplierMode: "manual" })}>${[1, 2, 4, 8].map((value) => b`<option value=${value} ?selected=${draft.multiplier === value}>×${value}</option>`)}</select></dd></div>
-                  <div><dt>Rated current</dt><dd>${preset?.rated_current_a ?? "Custom"}${preset ? " A" : ""}</dd></div>
-                  <div><dt>Output</dt><dd>${preset?.secondary ?? "Custom"}</dd></div>
-                  <div><dt>Official default gain</dt><dd>${preset?.default_gain_ct ?? "Custom"}</dd></div>
-                  <div><dt>Burden note</dt><dd>${preset?.notes || (preset?.requires_burden_jumper_cut ? "Review burden jumper." : "No special burden change.")}</dd></div>
-                </dl>
-              </details>
-            `;
+    }}
+                        >
+                          <option value="" ?selected=${draft.modelId === ""}>
+                            Choose model
+                          </option>
+                          ${inventory.catalog.presets.map((item) => b`<option value=${item.model_id} ?selected=${draft.modelId === item.model_id}>${item.label}</option>`)}
+                          <option
+                            value="custom"
+                            ?selected=${draft.modelId === "custom"}
+                          >
+                            Custom Gain
+                          </option></select
+                        >${preset ? b`<small>${preset.rated_current_a} A</small>` : A}<span
+                          class="sr-status"
+                          data-voltage-reference
+                          >${reference?.label || reference?.reference_id || circuit?.voltage_reference_id || "—"}</span
+                        ></label
+                      >
+                      ${!draft.preserveExistingGain && draft.modelId === "custom" ? b`<div class="ct-detail custom-fields">
+                              <label
+                                >Custom Gain
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max="65535"
+                                  step="1"
+                                  aria-label=${`CT${channel.channel} custom gain`}
+                                  aria-invalid=${!Number.isInteger(draft.customGainCt) || draft.customGainCt < 1 || draft.customGainCt > 65535}
+                                  aria-describedby=${fieldProblem ? `ct-error-${channel.channel}` : A}
+                                  ?disabled=${labelOnly}
+                                  .value=${draft.customGainCt === void 0 ? "" : String(draft.customGainCt)}
+                                  @input=${(event) => update(channel.channel, { customGainCt: Number(event.target.value) })}
+                              /></label>
+                            </div>` : A}
+                      ${retained && !draft.burdenAcknowledged && (draft.modelId === "custom" || preset?.requires_burden_jumper_cut) ? b`<p class="info-band">Existing CT settings retained. Changing CT settings requires any applicable burden-output confirmation.</p>` : A}
+                      ${!draft.preserveExistingGain && !retained && (draft.modelId === "custom" || preset?.requires_burden_jumper_cut) ? b`<div class="warning-band">
+                              <label class="check-row"
+                                ><input
+                                  type="checkbox"
+                                  aria-label=${`CT${channel.channel} burden output acknowledgement`}
+                                  ?disabled=${labelOnly}
+                                  .checked=${draft.burdenAcknowledged}
+                                  @change=${(event) => update(channel.channel, { burdenAcknowledged: event.target.checked })}
+                                />
+                                I checked the burden-output requirement for
+                                CT${channel.channel}</label
+                              >
+                            </div>` : A}
+                    </div>
+                    <span role="cell"
+                      ><span class="mobile-label">Range status</span
+                      >${draft.preserveExistingGain ? "Existing gain kept" : recommendation === null && preset ? "Rating exceeds ×8 range" : effectiveRange < (preset?.rated_current_a ?? 0) ? `Too small: ${effectiveRange} A` : `Up to ${effectiveRange} A`}</span
+                    >
+                  </div>
+                  ${allowPreserveExistingGain && !channel.selection_verified_against_config && channel.raw_gain_ct > 0 ? b`<label class="check-row preserve-gain"
+                          ><input
+                            type="checkbox"
+                            aria-label=${`CT${channel.channel} keep existing gain`}
+                            ?disabled=${labelOnly}
+                            .checked=${draft.preserveExistingGain === true}
+                            @change=${(event) => update(channel.channel, { preserveExistingGain: event.target.checked, expanded: true })}
+                          />Keep existing gain; CT model not recorded.</label
+                        >` : A}
+                  ${!draft.preserveExistingGain && preset && (recommendation === null || effectiveRange < preset.rated_current_a) ? b`<div class="warning-band" role="status">CT${channel.channel}: this selection needs a range of at least ${preset.rated_current_a} A. Continue is blocked.${recommendation ? b`<button class="secondary" @click=${() => update(channel.channel, { multiplier: recommendation, multiplierMode: "automatic" })}>Use valid ×${recommendation} range</button>` : A}</div>` : A}
+                  <details
+                    class="technical-details"
+                    ?open=${data.editor ? draft.technicalExpanded === true : draft.expanded}
+                    @toggle=${(event) => update(channel.channel, data.editor ? { technicalExpanded: event.currentTarget.open } : { expanded: event.currentTarget.open })}
+                  >
+                    <summary>Technical details</summary>
+                    <dl class="ct-detail">
+                      <div>
+                        <dt>Raw gain</dt>
+                        <dd>${channel.raw_gain_ct}</dd>
+                      </div>
+                      <div>
+                        <dt>Divided gain</dt>
+                        <dd>${gain ?? "—"}</dd>
+                      </div>
+                      <div>
+                        <dt>Voltage reference</dt>
+                        <dd data-voltage-reference>
+                          ${reference?.label || reference?.reference_id || circuit?.voltage_reference_id || "—"}
+                        </dd>
+                      </div>
+                      <div class="ct-reporting-multiplier">
+                        <dt>Reporting multiplier</dt>
+                        <dd>
+                          <label class="check-row"
+                            ><input
+                              type="checkbox"
+                              aria-label=${`CT${channel.channel} manual multiplier`}
+                              ?checked=${draft.multiplierMode === "manual"}
+                              ?disabled=${labelOnly || draft.preserveExistingGain}
+                              @change=${(event) => update(channel.channel, { multiplierMode: event.target.checked ? "manual" : "automatic", multiplier: event.target.checked ? draft.multiplier : recommendation ?? draft.multiplier })}
+                            />
+                            Manual override</label
+                          >
+                          <select
+                            aria-label=${`CT${channel.channel} multiplier`}
+                            .value=${String(draft.multiplier)}
+                            ?disabled=${labelOnly || draft.preserveExistingGain || draft.multiplierMode !== "manual"}
+                            @change=${(event) => update(channel.channel, { multiplier: Number(event.target.value), multiplierMode: "manual" })}
+                          >
+                            ${[1, 2, 4, 8].map((value) => b`<option value=${value} ?selected=${draft.multiplier === value}>×${value}</option>`)}
+                          </select>
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Rated current</dt>
+                        <dd>
+                          ${preset?.rated_current_a ?? "Custom"}${preset ? " A" : ""}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Output</dt>
+                        <dd>${preset?.secondary ?? "Custom"}</dd>
+                      </div>
+                      <div>
+                        <dt>Official default gain</dt>
+                        <dd>${preset?.default_gain_ct ?? "Custom"}</dd>
+                      </div>
+                      <div>
+                        <dt>Burden note</dt>
+                        <dd>
+                          ${preset?.notes || (preset?.requires_burden_jumper_cut ? "Review burden jumper." : "No special burden change.")}
+                        </dd>
+                      </div>
+                    </dl>
+                  </details>
+                </div>
+              `;
   })}
+          </div>
         </div>
       </div>
-      </div>
-      <p class="row-count">Showing ${rows[0]?.channel ?? 0}–${rows.at(-1)?.channel ?? 0} of ${inventory.channels.length} CTs</p>
-      ${!labelOnly && configuration && meterInventory ? totalsMigrationReview(meterInventory, updateConfiguration, nativePreview, freshTotals) : A}
-      ${!labelOnly && configuration && totals ? defaultTotalsSection(configuration, totals, nativeTotalsReadable, nativeTotalsWritable, updateConfiguration, nativeGraphState, meterInventory?.capabilities.reason_codes, existingConfiguration) : A}
-      ${!labelOnly && configuration && totals ? automaticTotalsSection(configuration, freshTotals || preserveNamedAutomaticDraft ? totals : null, automaticTotalsWritable, updateConfiguration, existingConfiguration) : A}
-      ${!labelOnly && configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : A}
+      <p>
+        ${labelOnly ? "Edit the names shown in Home Assistant." : "Choose a CT model for each used circuit. Reporting range is set automatically."}
+      </p>
+      ${meterInventory && !labelOnly ? b`<div class="graph-status">
+              <details>
+                <summary>Measurement details</summary>
+                ${impact ? b`<p>${impact.enabled_channel_count} enabled channels; ${impact.numeric_entity_count + impact.text_entity_count} ${meterInventory.totals.migration.native_visibility_resolved ? "Helper-managed measurements" : "confirmed Helper-managed measurements (incomplete: native visibility unresolved)"} (${impact.numeric_entity_count} numeric, ${impact.text_entity_count} text), ${impact.energy_entity_count} energy; ${impact.public_total_entity_count} public total entities; ${impact.internal_total_sensor_count} internal total sensors; approximately ${impact.approximate_publications_per_second.toFixed(1)} publications/sec.</p>` : b`<p role="status">${nativeGraphState === "pending" ? "Updating total graph and counts…" : "Total graph unavailable: correct the draft before reviewing counts."}</p>`}
+              </details>
+            </div>` : A}
+      ${impact && impact.numeric_entity_count + impact.text_entity_count >= 100 && !labelOnly ? b`<p class="warning-band" role="status">Warning: high entity count. Review enabled measurements if Home Assistant becomes slow.</p>` : A}
+      <p class="row-count">
+        Showing ${rows[0]?.channel ?? 0}–${rows.at(-1)?.channel ?? 0} of
+        ${inventory.channels.length} CTs
+      </p>
+      ${data.editor && !data.totalsOnly && !labelOnly ? b`<div class="editor-totals-summary"><strong>Optional totals</strong><span>${configuration?.aggregates.length ?? 0} custom totals. Review formulas and overlapping sources before applying.</span><button class="secondary" @click=${actions.openTotals}>Configure totals</button></div>` : A}
+      ${!data.editor || data.totalsOnly ? b`
+              ${!labelOnly && configuration && meterInventory ? totalsMigrationReview(meterInventory, updateConfiguration, nativePreview, freshTotals) : A}
+              ${!labelOnly && configuration && totals ? defaultTotalsSection(configuration, totals, nativeTotalsReadable, nativeTotalsWritable, updateConfiguration, nativeGraphState, meterInventory?.capabilities.reason_codes, existingConfiguration) : A}
+              ${!labelOnly && configuration && totals ? automaticTotalsSection(configuration, freshTotals || preserveNamedAutomaticDraft ? totals : null, automaticTotalsWritable, updateConfiguration, existingConfiguration) : A}
+              ${!labelOnly && configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : A}
+            ` : A}
       ${reviewRequirements}
       ${!continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration) ? b`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || "Resolve the configuration requirements above before continuing."}</p>` : A}
       ${skip && existingConfiguration && !labelOnly ? b`<p>Continue with saved meter settings to leave draft configuration changes unapplied.</p>` : A}
       <footer class="action-footer offset-footer">
+        ${data.editor ? b`<div class="editor-validation" role="status">
+                  ${ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || (data.editor.validationState === "pending" ? "Checking draft…" : data.editor.validationState === "failed" ? b`${data.editor.validationError || "Validation failed."}<button @click=${actions.retryValidation}>Retry validation</button>` : ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || `${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
+                </div>
+                ${!draftsAreValid(
+    inventory,
+    drafts,
+    labelOnly,
+    existingConfiguration
+  ) ? b`<button
+                        class="secondary"
+                        @click=${() => {
+    const issue = ctDraftBlockedReason(
+      inventory,
+      drafts,
+      labelOnly,
+      existingConfiguration
+    );
+    const channel = Number(issue.match(/^CT(\d+)/)?.[1]);
+    if (channel)
+      actions.fixChannel?.(
+        channel,
+        issue.includes("name") ? "name" : issue.includes("custom gain") ? "custom gain" : issue.includes("burden") ? "burden output acknowledgement" : "model"
+      );
+  }}
+                      >
+                        Fix
+                        ${ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration).match(/^CT\d+/)?.[0] ?? "first issue"}
+                      </button>` : A}` : A}
         <button class="secondary" ?disabled=${busy} @click=${back}>Back</button>
         ${skip && existingConfiguration && !labelOnly ? b`<button class="secondary" data-action="skip-circuit-changes" ?disabled=${busy} @click=${skip}>Continue to calibration with saved settings</button>` : A}
 
-        <button class="primary" data-action="continue" ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration)} @click=${review}>${busy ? b`<span class="loading-spinner" aria-hidden="true"></span>${busyLabel}` : actionLabel}</button>
+        <button
+          class="primary"
+          data-action="continue"
+          ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration)}
+          @click=${review}
+        >
+          ${busy ? b`<span class="loading-spinner" aria-hidden="true"></span>${busyLabel}` : actionLabel}
+        </button>
       </footer>
     </section>
   `;
+}
+function checkName(value) {
+  if (!value.trim()) return "enter a name.";
+  if (Array.from(value.trim()).length > 64) return "shorten the name to 64 characters or fewer.";
+  if (/\p{Cc}/u.test(value)) return "remove control characters from the name.";
+  return "";
 }
 function ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) {
   for (const channel of inventory.channels) {
     const draft = drafts.get(channel.channel);
     const name = `CT${channel.channel}`;
-    if (!draft || !draft.name.trim()) return `${name}: enter a name.`;
-    if (labelOnly || validDraft(inventory, draft, existingConfiguration?.channels.find((item) => item.channel === channel.channel))) continue;
+    if (!draft) return `${name}: enter a name.`;
+    const nameIssue = checkName(draft.name);
+    if (nameIssue) return `${name}: ${nameIssue}`;
+    if (labelOnly || validDraft(
+      inventory,
+      draft,
+      existingConfiguration?.channels.find(
+        (item) => item.channel === channel.channel
+      )
+    ))
+      continue;
     if (!draft.modelId) return `${name}: choose a CT model.`;
-    if (draft.modelId === "custom" && (!Number.isInteger(draft.customGainCt) || draft.customGainCt < 1 || draft.customGainCt > 65535)) return `${name}: enter a custom gain from 1 to 65535.`;
-    const preset = inventory.catalog.presets.find((item) => item.model_id === draft.modelId);
-    if ((draft.modelId === "custom" || preset?.requires_burden_jumper_cut) && !draft.burdenAcknowledged && !keepsExistingCtSettings(draft, existingConfiguration?.channels.find((item) => item.channel === channel.channel))) return `${name}: confirm the burden-output requirement beside the CT model.`;
+    if (draft.modelId === "custom" && (!Number.isInteger(draft.customGainCt) || draft.customGainCt < 1 || draft.customGainCt > 65535))
+      return `${name}: enter a custom gain from 1 to 65535.`;
+    const preset = inventory.catalog.presets.find(
+      (item) => item.model_id === draft.modelId
+    );
+    if ((draft.modelId === "custom" || preset?.requires_burden_jumper_cut) && !draft.burdenAcknowledged && !keepsExistingCtSettings(
+      draft,
+      existingConfiguration?.channels.find(
+        (item) => item.channel === channel.channel
+      )
+    ))
+      return `${name}: confirm the burden-output requirement beside the CT model.`;
     return `${name}: choose a valid model and reporting range.`;
   }
   return "";
 }
-const ROLES = ["grid", "solar", "generator", "subpanel", "branch", "two_pole", "custom", "unused"];
+const ROLES = [
+  "grid",
+  "solar",
+  "generator",
+  "subpanel",
+  "branch",
+  "two_pole",
+  "custom",
+  "unused"
+];
 function roleLabel(role) {
   return role === "grid" ? "Mains" : role === "branch" ? "Branch circuit" : role.replaceAll("_", " ");
 }
-const channelSources = (aggregate) => aggregate.sources.flatMap((source) => source.kind === "channel" ? [source.channel] : []);
+const channelSources = (aggregate) => aggregate.sources.flatMap(
+  (source) => source.kind === "channel" ? [source.channel] : []
+);
 function circuitConfigurationIsValid(configuration, ctCount) {
-  const references = new Set(configuration.meter.voltage_references.map((reference) => reference.reference_id));
-  const referenceByGroup = new Map(configuration.meter.voltage_references.flatMap((reference) => reference.group_keys.map((group) => [group, reference.reference_id])));
-  if (configuration.channels.length !== ctCount || new Set(configuration.channels.map((channel) => channel.channel)).size !== ctCount || configuration.channels.some((channel) => channel.channel < 1 || channel.channel > ctCount || !channel.name.trim() || !channel.model_id.trim() || !references.has(channel.voltage_reference_id) || channel.enabled === (channel.role === "unused") || referenceByGroup.get(`${channel.channel <= 6 ? "main" : `addon${Math.floor((channel.channel - 1) / 6)}`}_${Math.floor((channel.channel - 1) % 6 / 3) + 1}`) !== channel.voltage_reference_id)) return false;
+  const references = new Set(
+    configuration.meter.voltage_references.map(
+      (reference) => reference.reference_id
+    )
+  );
+  const referenceByGroup = new Map(
+    configuration.meter.voltage_references.flatMap(
+      (reference) => reference.group_keys.map(
+        (group) => [group, reference.reference_id]
+      )
+    )
+  );
+  if (configuration.channels.length !== ctCount || new Set(configuration.channels.map((channel) => channel.channel)).size !== ctCount || configuration.channels.some(
+    (channel) => channel.channel < 1 || channel.channel > ctCount || !channel.name.trim() || !channel.model_id.trim() || !references.has(channel.voltage_reference_id) || channel.enabled === (channel.role === "unused") || referenceByGroup.get(
+      `${channel.channel <= 6 ? "main" : `addon${Math.floor((channel.channel - 1) / 6)}`}_${Math.floor((channel.channel - 1) % 6 / 3) + 1}`
+    ) !== channel.voltage_reference_id
+  ))
+    return false;
   const ids = /* @__PURE__ */ new Set();
   try {
     for (const aggregate of configuration.aggregates) {
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(aggregate.aggregate_id) || ids.has(aggregate.aggregate_id) || !aggregate.name.trim() || !aggregate.sources.length || new Set(aggregate.sources.map((source) => JSON.stringify(source))).size !== aggregate.sources.length) return false;
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(aggregate.aggregate_id) || ids.has(aggregate.aggregate_id) || !aggregate.name.trim() || !aggregate.sources.length || new Set(aggregate.sources.map((source) => JSON.stringify(source))).size !== aggregate.sources.length)
+        return false;
       ids.add(aggregate.aggregate_id);
       const needed = aggregate.measurement_method === "two_ct_sum" ? 2 : aggregate.measurement_method === "direct" ? void 0 : 1;
       const channels = channelSources(aggregate);
-      if (channels.length && channels.length !== aggregate.sources.length || needed !== void 0 && (channels.length !== needed || channels.length !== aggregate.sources.length) || aggregate.energy_mode === "none" && aggregate.outputs.kwh || channels.some((channel) => channel < 1 || channel > ctCount || !configuration.channels[channel - 1]?.enabled)) return false;
-      const parent = derivedParentId(aggregate.aggregate_id, configuration.aggregates);
-      reparentAggregate(aggregate.aggregate_id, parent, configuration.aggregates);
+      if (channels.length && channels.length !== aggregate.sources.length || needed !== void 0 && (channels.length !== needed || channels.length !== aggregate.sources.length) || aggregate.energy_mode === "none" && aggregate.outputs.kwh || channels.some(
+        (channel) => channel < 1 || channel > ctCount || !configuration.channels[channel - 1]?.enabled
+      ))
+        return false;
+      const parent = derivedParentId(
+        aggregate.aggregate_id,
+        configuration.aggregates
+      );
+      reparentAggregate(
+        aggregate.aggregate_id,
+        parent,
+        configuration.aggregates
+      );
     }
   } catch {
     return false;
   }
-  if (configuration.automatic_totals.some((item) => item.name !== void 0 && !item.name.trim())) return false;
+  if (configuration.automatic_totals.some(
+    (item) => item.name !== void 0 && !item.name.trim()
+  ))
+    return false;
   return true;
 }
 function changesFromDrafts(inventory, drafts) {
   return inventory.channels.flatMap((channel) => {
     const draft = drafts.get(channel.channel);
     if (!draft || !isDirty(channel, draft)) return [];
-    if (draft.preserveExistingGain) return [{
+    if (draft.preserveExistingGain)
+      return [
+        {
+          channel: channel.channel,
+          name: draft.name.trim(),
+          model_id: channel.selected_model_id ?? "",
+          reporting_multiplier: channel.reporting_multiplier
+        }
+      ];
+    const preset = inventory.catalog.presets.find(
+      (item) => item.model_id === draft.modelId
+    );
+    const change = {
       channel: channel.channel,
       name: draft.name.trim(),
-      model_id: channel.selected_model_id ?? "",
-      reporting_multiplier: channel.reporting_multiplier
-    }];
-    const preset = inventory.catalog.presets.find((item) => item.model_id === draft.modelId);
-    const change = { channel: channel.channel, name: draft.name.trim(), model_id: draft.modelId, reporting_multiplier: draft.multiplier };
+      model_id: draft.modelId,
+      reporting_multiplier: draft.multiplier
+    };
     if (draft.modelId === "custom") {
-      if (draft.customGainCt !== void 0) change.custom_gain_ct = draft.customGainCt;
+      if (draft.customGainCt !== void 0)
+        change.custom_gain_ct = draft.customGainCt;
       change.custom_label = change.name;
       change.burden_output_acknowledged = draft.burdenAcknowledged;
     } else if (preset?.requires_burden_jumper_cut) {
@@ -2898,30 +4597,373 @@ function isDirty(channel, draft) {
   return draft.name !== channel.name || draft.modelId !== (channel.selected_model_id ?? "") || draft.multiplier !== channel.reporting_multiplier || draft.modelId === "custom" && resultingGain(void 0, draft.multiplier, draft.customGainCt) !== channel.raw_gain_ct;
 }
 function keepsExistingCtSettings(draft, existing) {
-  return Boolean(existing && draft.modelId === existing.model_id && draft.multiplier === existing.reporting_multiplier && (draft.customGainCt ?? null) === existing.custom_gain_ct);
+  return Boolean(
+    existing && draft.modelId === existing.model_id && draft.multiplier === existing.reporting_multiplier && (draft.customGainCt ?? null) === existing.custom_gain_ct
+  );
 }
 function validDraft(inventory, draft, existing) {
+  if (checkName(draft.name)) return false;
   if (draft.preserveExistingGain) return true;
-  if (!draft.name.trim() || !draft.modelId || ![1, 2, 4, 8].includes(draft.multiplier)) return false;
-  if (draft.modelId === "custom") return Number.isInteger(draft.customGainCt) && draft.customGainCt >= 1 && draft.customGainCt <= 65535 && (draft.burdenAcknowledged || keepsExistingCtSettings(draft, existing));
-  const preset = inventory.catalog.presets.find((item) => item.model_id === draft.modelId);
+  if (!draft.modelId || ![1, 2, 4, 8].includes(draft.multiplier))
+    return false;
+  if (draft.modelId === "custom")
+    return Number.isInteger(draft.customGainCt) && draft.customGainCt >= 1 && draft.customGainCt <= 65535 && (draft.burdenAcknowledged || keepsExistingCtSettings(draft, existing));
+  const preset = inventory.catalog.presets.find(
+    (item) => item.model_id === draft.modelId
+  );
   return Boolean(preset) && effectiveRangeIsSafe(preset, draft.multiplier) && (!preset?.requires_burden_jumper_cut || draft.burdenAcknowledged || keepsExistingCtSettings(draft, existing));
 }
 function effectiveRangeIsSafe(preset, multiplier) {
   return multiplier * 65.535 >= preset.rated_current_a;
 }
 function draftsAreValid(inventory, drafts, labelOnly = false, existingConfiguration = null) {
-  if (labelOnly) return [...drafts].every(([channel, draft]) => {
-    const current = inventory.channels.find((item) => item.channel === channel);
-    return Boolean(current) && Boolean(draft.name.trim());
-  });
+  if (labelOnly)
+    return [...drafts].every(([channel, draft]) => {
+      const current = inventory.channels.find(
+        (item) => item.channel === channel
+      );
+      return Boolean(current) && !checkName(draft.name);
+    });
   for (const channel of inventory.channels) {
     const draft = drafts.get(channel.channel);
     if (!draft) return false;
-    if (!validDraft(inventory, draft, existingConfiguration?.channels.find((item) => item.channel === channel.channel))) return false;
+    if (!validDraft(
+      inventory,
+      draft,
+      existingConfiguration?.channels.find(
+        (item) => item.channel === channel.channel
+      )
+    ))
+      return false;
   }
   return true;
 }
+function editorToolbar(data, actions) {
+  const editor = data.editor;
+  return b`<div class="editor-toolbar">
+    <label><span class="sr-status">Find circuit</span><input
+        type="search" placeholder="Find name or CT"
+        aria-label="Find circuit by name or CT number"
+        .value=${l(editor.search)}
+        @input=${(event) => actions.editorSearch?.(event.target.value)} /></label
+    ><span class="editor-counts"
+      >${editor.meterCount} meter edits · ${editor.labelCount} name edits</span
+    ><button
+      class="secondary discard-edits"
+      ?disabled=${!editor.hasEdits}
+      @click=${() => {
+    if (window.confirm(
+      "Discard all unsaved meter and Home Assistant name changes?"
+    ))
+      actions.discardAll?.();
+  }}
+    >
+      Discard all edits</button
+    >${editor.showLive ? b`<button @click=${actions.openLive}>Live readings</button>` : A}
+    ${editor.selected.length && !data.labelOnly ? b`<details>
+            <summary>
+              Edit ${editor.selected.length} selected CTs across boards
+            </summary>
+            <p>
+              ${editor.selected.map((channel) => `CT${channel}`).join(", ")}.
+              Names and voltage references are kept.
+            </p>
+            <form
+              @submit=${(event) => {
+    event.preventDefault();
+    const values = new FormData(
+      event.currentTarget
+    );
+    const patch = {};
+    const used = String(values.get("used"));
+    const role = String(values.get("role"));
+    const model = String(values.get("model"));
+    if (used) patch.enabled = used === "yes";
+    if (role) patch.role = role;
+    if (model) patch.modelId = model;
+    if (Object.keys(patch).length && window.confirm(
+      `Apply to CTs ${editor.selected.join(", ")}?
+Used: ${used || "keep"}
+Role: ${role || "keep"}
+Model: ${model || "keep"}
+All safety requirements still apply.`
+    ))
+      actions.applyBulk?.([...editor.selected], patch);
+  }}
+            >
+              <label
+                >Usage<select name="used">
+                  <option value="">Keep usage</option>
+                  <option value="yes">Used</option>
+                  <option value="no">Unused</option>
+                </select></label
+              ><label
+                >Role<select name="role">
+                  <option value="">Keep role</option>
+                  ${ROLES.filter((role) => role !== "unused").map((role) => b`<option value=${role}>${roleLabel(role)}</option>`)}
+                </select></label
+              ><label
+                >CT model<select name="model">
+                  <option value="">Keep model</option>
+                  ${data.inventory.catalog.presets.map((preset) => b`<option value=${preset.model_id}>${preset.label}</option>`)}
+                </select></label
+              ><button type="submit">Preview bulk change</button>
+            </form>
+          </details>` : A}
+  </div>`;
+}
+function applyBulkCircuitPatch(inventory, drafts, configuration, channels, patch) {
+  const selected = new Set(channels);
+  const next = new Map(drafts);
+  const preset = patch.modelId ? inventory.catalog.presets.find((item) => item.model_id === patch.modelId) : void 0;
+  if (patch.modelId && !preset)
+    throw new Error("Choose a supported CT model for bulk editing.");
+  for (const channel of inventory.channels) {
+    if (!selected.has(channel.channel)) continue;
+    const draft = next.get(channel.channel);
+    if (!draft) throw new Error(`CT${channel.channel}: draft unavailable.`);
+    if (preset)
+      next.set(channel.channel, {
+        ...draft,
+        modelId: preset.model_id,
+        multiplier: recommendedReportingMultiplier(preset.rated_current_a) ?? draft.multiplier,
+        multiplierMode: "automatic",
+        preserveExistingGain: false,
+        burdenAcknowledged: false
+      });
+  }
+  return {
+    drafts: next,
+    configuration: {
+      ...configuration,
+      channels: configuration.channels.map((channel) => {
+        if (!selected.has(channel.channel)) return channel;
+        const draft = next.get(channel.channel);
+        const enabled = patch.enabled ?? channel.enabled;
+        return {
+          ...channel,
+          enabled,
+          role: !enabled ? "unused" : patch.role ?? (channel.role === "unused" ? "branch" : channel.role),
+          ...preset ? {
+            model_id: draft.modelId,
+            reporting_multiplier: draft.multiplier,
+            burden_output_acknowledged: false,
+            custom_gain_ct: null,
+            custom_label: null
+          } : {}
+        };
+      })
+    }
+  };
+}
+const editorStyles = i$5`
+  main:has(.compact-editor) h1 { margin: 0 0 6px; }
+  main:has(.compact-editor) .selected-meter { margin: 0 0 10px; background: none; padding: 0; border: 0; }
+  .compact-editor .name-mode { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; max-width: 580px; }
+  .compact-editor .name-mode legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .compact-editor .name-mode label { cursor: pointer; min-height: 44px; font-weight: 500; line-height: 1.25; border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-small); padding: 0 8px; }
+  .compact-editor .name-mode label:has(:checked) { border-color: var(--accent); color: var(--accent); }
+  .editor-guides { display: flex; flex-wrap: wrap; gap: 8px; }
+  .editor-guides details { margin: 0; flex: 1; min-width: 120px; }
+  .editor-guides details[open] { flex: 1 0 100%; }
+  .editor-guides summary { padding: 4px 10px; font-size: 13px; }
+  .editor-guides summary::after { margin-left: auto; content: "+"; }
+  .editor-guides details[open] summary::after { content: "−"; }
+  .compact-editor .graph-status { min-height: 0; }
+  .compact-editor .circuit-summary input:not([type=checkbox]), .editor-toolbar input { padding: 6px 9px; border: 1px solid var(--border); }
+  .compact-editor .circuit-summary { padding: 5px 8px; }
+  .compact-editor .ct-select { min-height: 44px; cursor: pointer; }
+  .compact-editor .circuit-summary button { min-height: 44px; }
+  .compact-editor .editor-toolbar label { max-width: 420px; }
+  .editor-toolbar .discard-edits:disabled { display: none; }
+  .compact-editor #board-panel { scroll-margin-bottom: 145px; }
+  .compact-editor :is(input,select,button) { scroll-margin-block: 50px 140px; }
+  @media(max-width: 720px) {
+    main:has(.compact-editor) { padding-inline: 10px; padding-bottom: 166px; }
+    main:has(.compact-editor) h1 { font-size: 20px; }
+    main:has(.compact-editor) .selected-meter { font-size: 12px; }
+    .compact-editor .name-mode, .compact-editor .board-tabs { font-size: 13px; }
+    .compact-editor .board-tabs { gap: 6px; }
+    .compact-editor .board-tabs button { padding: 5px 10px; }
+    .compact-editor .editor-toolbar { flex-wrap: wrap; gap: 5px; }
+    .compact-editor .editor-counts { display: none; }
+    .compact-editor .editor-toolbar label { min-width: 120px; }
+    .compact-editor .editor-toolbar button { font-size: 13px; padding: 6px 8px; }
+    .compact-editor .circuit-summary { padding: 4px; column-gap: 4px; grid-template-columns: 52px minmax(0, 1fr) 44px 44px; }
+    .compact-editor .circuit-summary small { font-size: 11px; line-height: 1.35; }
+    .compact-editor .action-footer.offset-footer { position: fixed; inset: auto 0 0; width: auto; padding: 8px 10px; gap: 6px; display: flex; flex-wrap: wrap; align-items: center; }
+    .compact-editor .action-footer.offset-footer button { font-size: 13px; padding: 6px; }
+    .compact-editor .action-footer.offset-footer .primary { flex: 1; min-width: 100px; }
+    .compact-editor .action-footer.offset-footer [data-action=skip-circuit-changes] { order: 5; width: 100%; min-height: 38px; }
+    .compact-editor .editor-validation { line-height: 1.3; }
+  }
+  .compact-editor .ct-field-error {
+    color: var(--error-color, #b3261e);
+  }
+  .compact-editor .ct-name-summary {
+    grid-template-columns: 48px minmax(0, 1fr) 44px;
+  }
+  .compact-editor .action-footer.offset-footer .editor-validation {
+    grid-column: 1 / -1;
+  }
+  .compact-editor > [data-ct-blocked-reason] {
+    display: none;
+  }
+  .compact-editor .editor-safety summary {
+    color: var(--warning-color, #a04409);
+    font-size: 12px;
+  }
+
+  .physical-ct-ports {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    max-width: 240px;
+    margin: 8px auto;
+    padding: 10px;
+    border: 2px solid var(--divider-color, #aaa);
+    border-radius: 8px;
+  }
+  .total-goals {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .compact-editor .ct-board-map p {
+    font-size: 12px;
+  }
+
+  .compact-editor [hidden] {
+    display: none !important;
+  }
+  .editor-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin: 8px 0;
+  }
+  .editor-toolbar label {
+    flex: 1;
+    min-width: 160px;
+  }
+  .editor-toolbar input {
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .editor-toolbar > span {
+    font-size: 12px;
+  }
+  .editor-toolbar details {
+    flex-basis: 100%;
+  }
+  .editor-toolbar form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .compact-editor .ct-header {
+    display: none;
+  }
+  .compact-editor .ct-window {
+    max-height: none;
+    overflow: visible;
+  }
+  .circuit-summary {
+    display: grid;
+    grid-template-columns: 62px minmax(0, 1fr) 44px 44px;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--divider-color, #ddd);
+  }
+  .circuit-summary label {
+    min-width: 0;
+  }
+  .circuit-summary input:not([type="checkbox"]) {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 36px;
+  }
+  .circuit-summary small {
+    display: block;
+    font-size: 12px;
+    color: var(--secondary-text-color, #666);
+    line-height: 1.4;
+  }
+  .circuit-summary button {
+    min-width: 0;
+    padding: 3px;
+    font-size: 12px;
+    min-height: 36px;
+  }
+  .ct-select {
+    display: flex;
+    gap: 3px;
+    align-items: center;
+    font-size: 12px;
+  }
+  .editor-totals-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 0;
+  }
+  .editor-totals-summary span {
+    flex: 1;
+    font-size: 13px;
+  }
+  .editor-validation {
+    flex-basis: 100%;
+    font-size: 13px;
+  }
+  .compact-editor .action-footer {
+    position: fixed;
+    bottom: 0;
+    background: var(--surface, var(--card-background-color, white));
+    z-index: 3;
+    padding: 10px 32px;
+  }
+  main:has(.compact-editor) { padding-bottom: 175px; }
+  .compact-editor .board-tabs {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+  }
+  .compact-editor .board-tabs button {
+    flex-shrink: 0;
+  }
+  .totals-validation {
+    grid-column: 1 / -1;
+    flex-basis: 100%;
+  }
+  .totals-screen .action-footer {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  @media (max-width: 600px) {
+    .compact-editor .action-footer.offset-footer {
+      grid-template-columns: 1fr auto;
+    }
+    .compact-editor .action-footer button {
+      min-width: 0;
+      padding-inline: 8px;
+    }
+    .compact-editor .info-band,
+    .compact-editor .warning-band {
+      font-size: 12px;
+      padding: 6px 8px;
+      margin: 6px 0;
+    }
+    .compact-editor .ct-table {
+      min-width: 0;
+    }
+    .circuit-expanded {
+      padding: 8px;
+      background: var(--secondary-background-color, #f5f5f5);
+    }
+  }
+`;
 const formatNumber = (value) => value.toFixed(2);
 function calibrationProgress(referenceReady, stability2, result, _plan = "full") {
   const labels = ["Set reference", "Check stability", "Run calibration", "Verify gain"];
@@ -2974,7 +5016,7 @@ function calibrationEvidence(result) {
     </details>
   </section>`;
 }
-function currentStep(topology2, inventory, session2, channel, references, reportingMultiplier, stability2, result, completedInstanceIds, select, setReference, setReportingMultiplier, check, calibrate, reconnect, cancel, busy = false, calibrationAvailable = true) {
+function currentStep(topology2, inventory, session2, channel, references, reportingMultiplier, stability2, result, completedInstanceIds, select, setReference, setReportingMultiplier, check, calibrate, reconnect, cancel, busy = false, calibrationAvailable = true, visual) {
   const ctCount = topology2?.ct_count ?? inventory?.channels.length ?? 6;
   const board = Math.floor((channel - 1) / 6);
   const group = Math.floor((channel - 1) / 3);
@@ -3007,6 +5049,7 @@ function currentStep(topology2, inventory, session2, channel, references, report
       </div>
       <h2>Calibrate CT${first}–CT${first + 2}</h2>
       <p>Leave blank to keep existing gains. Select references only for channels to calibrate.</p>
+      ${visualCalibration(visual)}
       ${calibrationSourceEvidence(session2, sourceIds, "Current", completedInstanceIds)}
       <div class="reference-block">
         ${channels.map((value) => b`<label>CT${value} · ${inventory?.channels.find((item) => item.channel === value)?.name ?? "Unnamed circuit"} reference (A)
@@ -3985,7 +6028,7 @@ function topologyStep(topology2, projectVersion, back, continueFlow, forceMismat
     </section>
   `;
 }
-function voltageStep(topology2, session2, board, references, referenceLabels = [], stability2, results, busy, selectBoard, setReference, check, calibrate, reconnect, cancel, calibrationAvailable = true) {
+function voltageStep(topology2, session2, board, references, referenceLabels = [], stability2, results, busy, selectBoard, setReference, check, calibrate, reconnect, cancel, calibrationAvailable = true, visual) {
   const count = references.length;
   const referenceReady = references.some((value) => value > 0) && references.every((value) => value === 0 || Number.isFinite(value) && value >= 1 && value <= 600);
   const sourceIds = board === 0 ? ["meter_main1", "meter_main2"] : [`addon${board}_1`, `addon${board}_2`];
@@ -4008,6 +6051,7 @@ function voltageStep(topology2, session2, board, references, referenceLabels = [
       <div id="voltage-board-panel" role="tabpanel" aria-labelledby=${`voltage-board-tab-${board}`}>
       <h2>Calibrate Voltage</h2>
       <p>Enter a trusted reference for each voltage to calibrate. Leave other references blank to keep their existing gains.</p>
+      ${visualCalibration(visual)}
       ${calibrationSourceEvidence(session2, sourceIds, "Voltage", completedInstanceIds)}
       <div class="reference-block">
         ${Array.from({ length: count }, (_2, index) => b`<label>${referenceLabels[index] ?? (count === 1 ? "Trusted instrument" : `Voltage ${index + 1}`)} trusted reference
@@ -4233,7 +6277,23 @@ const panelStyles = i$5`
   .diff-line.added { background: color-mix(in srgb, var(--success) 14%, var(--surface)); }
   .diff-line.removed { background: color-mix(in srgb, var(--danger) 14%, var(--surface)); }
   .status-list, .summary-list { display: grid; gap: 8px; }
-  .confirmation-actions { display: flex; gap: 12px; margin-top: 20px; }
+  .confirmation-actions { display: flex; gap: 12px; min-width: 0; }
+  .confirmation-actions button { white-space: normal; min-width: 0; }
+  .action-footer:has(.confirmation-actions) { gap: 10px; }
+  .install-stages { display: flex; flex-wrap: wrap; padding: 0; gap: 6px; list-style: none; }
+  .install-stages li { padding: 3px 9px; border: 1px solid var(--border); border-radius: var(--radius-small); }
+  .install-stages [aria-current="step"] { color: var(--on-accent); background: var(--accent); font-weight: 600; }
+  .review-changes { overflow-wrap: anywhere; }
+  .review-changes h3 { margin: 16px 0 4px; }
+  .review-changes ul { margin: 0; padding-inline-start: 18px; }
+  .review-table { overflow: auto; }
+  .review-table td { overflow-wrap: anywhere; }
+  .measurement-evidence article { margin: 8px 0; border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; background: var(--surface); }
+  .measurement-evidence h4 { margin: 0; }
+  .measurement-evidence dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 8px; }
+  .measurement-evidence dt { color: var(--muted); }
+  .measurement-evidence dd { font-weight: 500; margin: 0; overflow-wrap: anywhere; }
+  .measurement-evidence ul { columns: 220px; }
   .check-row { display: flex; align-items: center; gap: 10px; }
   .meter-settings-grid, .voltage-reference-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; max-width: 860px; }
   .meter-settings-grid label, .voltage-reference-card label { display: grid; gap: 6px; font-weight: var(--ha-font-weight-bold, 700); }
@@ -4498,8 +6558,15 @@ class CircuitSetupPanel extends i$2 {
     this.hass = null;
     this.panel = null;
     this.api = null;
+    this.accessScope = null;
     this.setup = null;
     this.step = "setup";
+    this.surface = "workflow";
+    this.homeStart = null;
+    this.homeHistory = null;
+    this.homeBlocked = false;
+    this.homeTotals = false;
+    this.liveFromCircuits = false;
     this.journeyOrigin = "existing_meter";
     this.configurationMode = null;
     this.existingConfigurationChoice = null;
@@ -4516,6 +6583,7 @@ class CircuitSetupPanel extends i$2 {
     this.inventory = null;
     this.transaction = null;
     this.session = null;
+    this.readings = new ReadingsFeed(() => this.requestUpdate());
     this.stabilityByTarget = /* @__PURE__ */ new Map();
     this.calibrationByTarget = /* @__PURE__ */ new Map();
     this.restartResult = null;
@@ -4563,7 +6631,18 @@ class CircuitSetupPanel extends i$2 {
     this.offsetFinalization = null;
     this.drafts = /* @__PURE__ */ new Map();
     this.reviewCorrection = null;
+    this.labelReview = null;
+    this.overview = null;
     this.labelOnly = false;
+    this.savedLabels = /* @__PURE__ */ new Map();
+    this.labelEdits = /* @__PURE__ */ new Map();
+    this.previousDraft = null;
+    this.originalDrafts = /* @__PURE__ */ new Map();
+    this.storageWarning = false;
+    this.graphError = "";
+    this.search = "";
+    this.selectedChannels = /* @__PURE__ */ new Set();
+    this.totalsOpen = false;
     this.error = "";
     this.announcement = "";
     this.firmwareIndex = null;
@@ -4597,7 +6676,7 @@ class CircuitSetupPanel extends i$2 {
     this.inspectionTargetId = null;
   }
   static {
-    this.styles = panelStyles;
+    this.styles = [panelStyles, editorStyles, meterStyles];
   }
   static {
     this.properties = {
@@ -4612,6 +6691,7 @@ class CircuitSetupPanel extends i$2 {
     void this.ensureApi(generation);
   }
   disconnectedCallback() {
+    this.readings.stop();
     ++this.connectionGeneration;
     ++this.operationGeneration;
     ++this.transactionSubscriptionScope;
@@ -4643,8 +6723,25 @@ class CircuitSetupPanel extends i$2 {
     this.pendingAction = "";
     super.disconnectedCallback();
   }
+  willUpdate(changed) {
+    if (!(changed.has("hass") || changed.has("panel"))) return;
+    const scope = JSON.stringify([this.hass?.user?.id, this.panel?.config.entry_id]);
+    if (this.accessScope !== null && scope !== this.accessScope) {
+      ++this.connectionGeneration;
+      this.clearSetupSubscription();
+      this.selectDevice(null);
+      this.api = null;
+      this.setup = null;
+      this.step = "setup";
+      this.pendingAction = "";
+      this.error = this.announcement = "";
+    }
+    this.accessScope = scope;
+  }
   updated(changed) {
     if ((changed.has("hass") || changed.has("panel")) && this.isConnected) void this.ensureApi(this.connectionGeneration);
+    const streaming = this.surface === "live" || this.surface === "workflow" && ["calibration-plan", "voltage", "current"].includes(this.step);
+    if (this.isConnected) this.readings.sync(this.api, streaming && this.overview ? this.selectedDeviceId : null, this.surface === "live");
     if (!this.error) this.lastFocusedError = "";
     if (this.error && this.error !== this.lastFocusedError) {
       this.lastFocusedError = this.error;
@@ -4713,7 +6810,7 @@ class CircuitSetupPanel extends i$2 {
       this.requestUpdate();
       return;
     }
-    if (this.step !== "setup" || this.topology) return this.requestUpdate();
+    if (this.surface !== "workflow" || this.step !== "setup" || this.topology) return this.requestUpdate();
     if (this.selectedDeviceId || this.existingSearchComplete || this.existingInspection) return this.requestUpdate();
     const bound = snapshot.devices.find((device2) => device2.entry_id === snapshot.bound_device_id);
     if (bound) {
@@ -4823,6 +6920,7 @@ class CircuitSetupPanel extends i$2 {
     }
   }
   resetCalibrationRun() {
+    this.readings.tracker.clear();
     this.calibrationMeterSettings = null;
     this.calibrationInventory = null;
     this.safetyAcknowledged = false;
@@ -4851,6 +6949,7 @@ class CircuitSetupPanel extends i$2 {
     this.currentSkipped = false;
   }
   selectDevice(deviceId) {
+    this.readings.stop();
     ++this.operationGeneration;
     this.inspectionToken = null;
     this.inspectionTargetId = null;
@@ -4859,6 +6958,11 @@ class CircuitSetupPanel extends i$2 {
     this.clearSubscription("session");
     const isNewInstall = deviceId !== null && deviceId === this.newInstallDeviceId;
     this.selectedDeviceId = deviceId;
+    this.surface = "workflow";
+    this.homeStart = null;
+    this.homeHistory = null;
+    this.homeBlocked = false;
+    this.homeTotals = false;
     this.existingCandidates = [];
     this.existingSearchComplete = false;
     this.existingInspection = null;
@@ -4877,6 +6981,18 @@ class CircuitSetupPanel extends i$2 {
     this.reviewCorrection = null;
     this.session = null;
     this.drafts = /* @__PURE__ */ new Map();
+    this.labelReview = null;
+    this.overview = null;
+    this.labelOnly = false;
+    this.labelEdits.clear();
+    this.savedLabels.clear();
+    this.originalDrafts.clear();
+    this.previousDraft = null;
+    this.storageWarning = false;
+    this.search = "";
+    this.selectedChannels.clear();
+    this.totalsOpen = false;
+    this.graphError = "";
     this.meterSettingsDraft = null;
     this.meterConfiguration = null;
     this.verifiedMeterConfiguration = null;
@@ -4949,16 +7065,18 @@ class CircuitSetupPanel extends i$2 {
     }) };
     this.drafts = new Map(this.inventory.channels.map((channel) => {
       const settings = configured.get(channel.channel);
-      const modelId = channel.selected_model_id ?? settings?.model_id ?? "";
+      const original = this.sourceMeterConfiguration?.meter.configuration.channels.find((item) => item.channel === channel.channel);
+      const legacyEdit = this.configurationMode === "legacy_editable" && settings && original && (settings.model_id !== original.model_id || settings.reporting_multiplier !== original.reporting_multiplier || settings.custom_gain_ct !== original.custom_gain_ct);
+      const modelId = legacyEdit ? settings.model_id : channel.selected_model_id ?? settings?.model_id ?? "";
       const preset = inventory.catalog.presets.find((item) => item.model_id === modelId);
       return [channel.channel, {
-        name: channel.name,
+        name: settings?.name ?? channel.name,
         modelId,
-        multiplier: channel.reporting_multiplier,
+        multiplier: legacyEdit ? settings.reporting_multiplier : channel.reporting_multiplier,
         customGainCt: modelId === "custom" ? settings?.custom_gain_ct ?? channel.raw_gain_ct * channel.reporting_multiplier : void 0,
         burdenAcknowledged: settings?.burden_output_acknowledged ?? (channel.selection_verified_against_config && (modelId === "custom" || preset?.requires_burden_jumper_cut === true)),
         expanded: false,
-        preserveExistingGain: this.configurationMode === "legacy_editable" && !channel.selection_verified_against_config && channel.raw_gain_ct > 0,
+        preserveExistingGain: this.configurationMode === "legacy_editable" && !legacyEdit && !channel.selection_verified_against_config && channel.raw_gain_ct > 0,
         multiplierMode: "automatic"
       }];
     }));
@@ -5027,6 +7145,9 @@ class CircuitSetupPanel extends i$2 {
       this.fail(new Error(), "That workflow step is not available for the selected meter.");
       return;
     }
+    this.surface = "workflow";
+    if (step !== "ct") this.labelReview = null;
+    if (step !== "ct") this.totalsOpen = false;
     if (step === "calibration-plan") this.calibrationPlan = null;
     this.step = step;
     this.error = "";
@@ -5039,6 +7160,10 @@ class CircuitSetupPanel extends i$2 {
   }
   back() {
     if (this.navigationBusy()) return;
+    if (this.homeStart === this.step && !this.transaction && !this.session && this.overview) {
+      this.showHome();
+      return;
+    }
     if (this.step === "calibration-plan" && this.skipCircuitChanges) {
       this.calibrationPlan = null;
       this.navigate("ct");
@@ -5253,6 +7378,8 @@ class CircuitSetupPanel extends i$2 {
       this.existingInspection = null;
       this.announcement = runtimeOnly ? "Meter selected for calibration." : "Meter imported into ESPHome Builder.";
       this.showTopologyResult(result);
+      await this.loadOverview(api, deviceId, generation);
+      if (!owns()) return;
       fallback = "Saved work could not be loaded.";
       await this.restoreActiveWork(api, deviceId, generation);
     } catch (error) {
@@ -5289,6 +7416,123 @@ class CircuitSetupPanel extends i$2 {
     }
     throw new Error("helper rebind timed out");
   }
+  async loadOverview(api, deviceId, generation) {
+    try {
+      const overview2 = await api.getMeterOverview(deviceId);
+      if (!this.ownsOperation(generation, api, deviceId)) return;
+      this.overview = overview2;
+      this.savedLabels = new Map(overview2.ha_labels.flatMap(({ channel, name }) => name ? [[channel, name]] : []));
+    } catch {
+    }
+  }
+  showHome(blocked = false) {
+    this.homeBlocked = blocked;
+    this.surface = "home";
+    this.homeStart = null;
+    this.homeTotals = false;
+    this.totalsOpen = false;
+    this.skipCircuitChanges = false;
+    this.labelOnly = false;
+    this.labelReview = null;
+    this.existingConfigurationChoice = null;
+    this.calibrationPlan = null;
+    this.search = "";
+    this.selectedChannels.clear();
+    this.focusHeading = true;
+    if (!blocked) this.error = "";
+    this.requestUpdate();
+  }
+  homeAction(action) {
+    if (this.navigationBusy() || !this.selectedDeviceId) return;
+    if (action === "retry") {
+      void this.configureDevice(this.selectedDeviceId);
+      return;
+    }
+    if (action === "choose") {
+      this.returnToSetup();
+      return;
+    }
+    if (this.homeBlocked || this.previousDraft && action !== "live") return;
+    if (action === "live") {
+      this.liveFromCircuits = false;
+      this.surface = "live";
+      this.focusHeading = true;
+      this.requestUpdate();
+      return;
+    }
+    const legacy = this.configurationMode === "legacy_editable";
+    if (action === "calibrate") {
+      if (legacy) this.existingConfigurationChoice = "calibrate_only";
+      this.skipCircuitChanges = this.configurationMode !== "runtime_only" && this.hasCanonicalChanges();
+      this.homeStart = "calibration-plan";
+    } else if (legacy) this.homeStart = "legacy-review";
+    else if (action === "configure-meter" || !this.meterProfileConfirmed) this.homeStart = "meter";
+    else {
+      this.homeTotals = this.totalsOpen = action === "totals";
+      this.homeStart = "ct";
+      this.board = 0;
+    }
+    this.navigate(this.homeStart);
+  }
+  renderHome() {
+    const title = this.setup?.devices.find((item) => item.entry_id === this.selectedDeviceId)?.title;
+    const edits = this.meterConfiguration && this.sourceMeterConfiguration ? this.editorState() : null;
+    return b`<main class="meter-home">
+      <div class="product-title">CircuitSetup Energy Meter Helper</div>
+      <h1 id="step-heading" tabindex="-1">${title ?? "Energy meter"}</h1>
+      ${this.error ? b`<div class="error-panel" role="alert" tabindex="-1">${this.error}</div>` : A}
+      ${this.previousDraftNotice()}
+      ${this.storageWarning ? b`<p class="warning-band">Tab storage is unavailable. Keep this panel open until you save your edits.</p>` : A}
+      ${meterHome({
+      overview: this.overview,
+      mode: this.workflowContext().configurationMode,
+      channels: this.topology?.ct_count,
+      authority: this.homeHistory?.source_authority,
+      meterEdits: edits?.meterCount ?? 0,
+      nameEdits: edits?.labelCount ?? 0,
+      busy: this.navigationBusy(),
+      blocked: this.homeBlocked,
+      stale: Boolean(this.previousDraft),
+      devices: this.setup?.devices.length ?? 0
+    }, (action) => this.homeAction(action))}
+      <div class="sr-status" role="status">${this.announcement}</div>
+    </main>`;
+  }
+  async returnAfterFinish(message) {
+    const deviceId = this.overview && this.selectedDeviceId;
+    this.pendingAction = "";
+    this.selectDevice(null);
+    this.navigate("setup");
+    this.announcement = message;
+    if (deviceId) await this.configureDevice(deviceId);
+  }
+  renderReadings() {
+    const writable = this.configurationMode === "helper_managed" && !!this.meterConfiguration && this.meterProfileConfirmed && !this.previousDraft;
+    const inventory = this.sourceMeterConfiguration?.meter ?? this.inventory;
+    return b`<main class="meter-home">
+      <div class="product-title">CircuitSetup Energy Meter Helper</div>
+      <h1 id="step-heading" tabindex="-1">Live readings</h1>
+      ${!writable ? b`<p class="info-band">Read only. Naming circuits requires a confirmed, editable configuration.</p>` : A}
+      <csem-live-readings .snapshot=${this.readings.snapshot} .inventory=${inventory}
+        .ctCount=${this.topology.ct_count} .writable=${writable} .error=${this.readings.error}
+        @retry-readings=${() => {
+      this.readings.stop();
+      this.requestUpdate();
+    }}
+        @back=${() => this.liveFromCircuits ? this.navigate("ct") : this.showHome()}
+        @confirm-circuits=${(event) => {
+      if (!writable || !this.readings.snapshot?.connected || this.readings.error) return;
+      const { channels, name } = event.detail;
+      if (!name.trim() || !channels.length || channels.length > 2 || new Set(channels).size !== channels.length || channels.some((ct) => !this.drafts.has(ct))) return;
+      this.labelOnly = false;
+      channels.forEach((ct, i4) => this.updateDraft(ct, { name: name.trim() + (channels.length === 2 ? ` L${i4 + 1}` : "") }));
+      if (!this.liveFromCircuits) this.homeStart = "ct";
+      this.navigate("ct");
+      void this.focusChannel(channels[0]);
+      this.announcement = "Names added to the meter draft. Review before saving.";
+    }}></csem-live-readings>
+    </main>`;
+  }
   async loadTopology() {
     if (!this.api || !this.selectedDeviceId) return;
     const api = this.api;
@@ -5307,9 +7551,16 @@ class CircuitSetupPanel extends i$2 {
         if (!this.ownsOperation(generation, api, deviceId)) return;
         this.setMeterConfiguration(configuration);
       }
+      await this.loadOverview(api, deviceId, generation);
+      if (!this.ownsOperation(generation, api, deviceId)) return;
       fallback = "Saved work could not be loaded.";
       await this.restoreActiveWork(api, deviceId, generation);
     }, () => fallback, () => this.ownsOperation(generation, api, deviceId));
+    if (!this.ownsOperation(generation, api, deviceId) || !this.error) return;
+    if (!this.overview) await this.loadOverview(api, deviceId, generation);
+    if (this.ownsOperation(generation, api, deviceId) && this.overview && !this.session && !this.transaction) {
+      this.showHome(true);
+    }
   }
   async restoreActiveWork(api, deviceId, generation) {
     if (!this.topology) return;
@@ -5324,13 +7575,16 @@ class CircuitSetupPanel extends i$2 {
     if (this.transactionPurpose === "install_configuration" && this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === null) this.existingConfigurationChoice = "manage_with_helper";
     this.restartResult = active.verified_calibration;
     if (this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === null && (this.session || this.calibrationHandoff || this.restartResult)) this.existingConfigurationChoice = "calibrate_only";
+    const canOpenHome = this.overview && this.journeyOrigin === "existing_meter" && !this.error && !topologyMismatch(this.topology);
     if (!this.transaction && !this.session && !this.restartResult) {
+      this.restoreDraft();
+      if (canOpenHome) {
+        this.showHome(!this.overview.connected);
+        return;
+      }
       if (!this.error && !topologyMismatch(this.topology)) {
         if (this.configurationMode === "runtime_only") this.navigate("calibration-plan");
-        else if (this.meterConfiguration) {
-          this.initializeInventory(this.meterConfiguration);
-          this.navigate(this.configurationMode === "legacy_editable" ? "legacy-review" : "meter");
-        }
+        else if (this.meterConfiguration) this.navigate(this.configurationMode === "legacy_editable" ? "legacy-review" : "meter");
       }
       return;
     }
@@ -5341,6 +7595,17 @@ class CircuitSetupPanel extends i$2 {
         this.transaction = null;
         this.transactionPurpose = null;
       }
+    }
+    if (canOpenHome && (!this.transaction || ["verified", "rolled_back"].includes(this.transaction.state)) && (!this.session || this.session.state === "verified" && !this.session.has_pending_calibration && !this.session.gain_recovery) && !this.offsetRecoveryPending() && !(this.session && this.restartResult?.source_handoff_available) && !(this.restartResult?.source_handoff_firmware_installed && this.restartResult.source_authority !== "configuration")) {
+      this.homeHistory = this.restartResult;
+      this.restartResult = null;
+      this.session = null;
+      this.transaction = null;
+      this.transactionPurpose = null;
+      this.calibrationHandoff = false;
+      this.restoreDraft();
+      this.showHome(!this.overview.connected);
+      return;
     }
     this.receiveGainSession(this.session, true);
     this.navigate(resumeWorkflowRoute(this.workflowContext()));
@@ -5561,6 +7826,7 @@ class CircuitSetupPanel extends i$2 {
     this.meterFrequencyTouched = false;
     this.meterNominalVoltageTouched = /* @__PURE__ */ new Set();
     this.initializeInventory(this.meterConfiguration);
+    this.originalDrafts = new Map(this.drafts);
     if (JSON.stringify(this.meterConfiguration.configuration) !== JSON.stringify(configuration.configuration)) {
       this.totalGraphState = "pending";
       void this.refreshTotalGraph(this.meterConfiguration.configuration);
@@ -5639,11 +7905,164 @@ class CircuitSetupPanel extends i$2 {
     this.drafts = new Map(Array.from(this.drafts, ([channel, fresh]) => [channel, drafts.get(channel) ?? fresh]));
     this.announcement = "Live CT data reloaded. Review the preserved changes again.";
   }
+  storageKey() {
+    return draftKey(this.hass?.user?.id, this.panel?.config.entry_id, this.selectedDeviceId);
+  }
+  labelChanges() {
+    return Array.from(this.labelEdits, ([channel, name]) => ({ channel, name: name.trim() }));
+  }
+  visibleDrafts() {
+    if (!this.labelOnly) return this.drafts;
+    return new Map(Array.from(this.drafts, ([channel, draft]) => [channel, {
+      ...draft,
+      name: this.labelEdits.get(channel) ?? this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory.channels[channel - 1].name
+    }]));
+  }
+  editorState() {
+    const initial = this.sourceMeterConfiguration?.meter.configuration;
+    const current = this.meterConfiguration.configuration;
+    const changed = current.channels.filter((ct, i4) => JSON.stringify(ct) !== JSON.stringify(initial?.channels[i4])).map((ct) => ct.channel);
+    const other = ["meter", "power_quality", "status_fields", "default_totals", "automatic_totals", "aggregates", "totals_change_intent"].filter((key) => JSON.stringify(current[key]) !== JSON.stringify(initial?.[key]));
+    return {
+      search: this.search,
+      selected: [...this.selectedChannels],
+      dirtyChannels: this.labelOnly ? [...this.labelEdits.keys()] : changed,
+      meterCount: changed.length + other.length,
+      labelCount: this.labelEdits.size,
+      hasEdits: !!(changed.length || other.length || this.labelEdits.size),
+      showLive: Boolean(this.overview && !this.labelOnly && this.topology),
+      validationState: this.labelOnly ? "ready" : this.totalGraphState === "invalid" ? "failed" : this.totalGraphState,
+      validationError: this.graphError
+    };
+  }
+  undoChannel(channel) {
+    if (this.labelOnly) {
+      this.labelEdits.delete(channel);
+      this.saveDraft();
+      this.requestUpdate();
+      return;
+    }
+    const original = this.originalDrafts.get(channel);
+    const saved = this.sourceMeterConfiguration?.meter.configuration.channels[channel - 1];
+    const configuration = this.meterConfiguration?.configuration;
+    if (!original || !saved || !configuration) return;
+    this.drafts = new Map(this.drafts).set(channel, { ...original });
+    this.updateCircuitConfiguration({ ...configuration, channels: configuration.channels.map((ct) => ct.channel === channel ? { ...saved, voltage_reference_id: ct.voltage_reference_id } : ct) });
+  }
+  discardEdits() {
+    const source = this.sourceMeterConfiguration?.meter;
+    if (!source) return;
+    this.labelEdits.clear();
+    this.selectedChannels.clear();
+    this.search = "";
+    this.packageOptionsTouched = false;
+    this.setMeterConfiguration(structuredClone(source));
+    this.saveDraft(true);
+    this.announcement = "All local edits discarded.";
+    this.requestUpdate();
+  }
+  applyBulk(channels, patch) {
+    if (this.labelOnly || !this.inventory || !this.meterConfiguration || this.navigationBusy()) return;
+    const configuration = this.meterConfiguration.configuration;
+    if (patch.enabled === false) {
+      const affected = configuration.aggregates.filter((total) => total.sources.some((source) => source.kind === "channel" && channels.includes(source.channel)));
+      if (affected.length) {
+        this.fail(null, `Remove selected CTs from ${affected.map((total) => total.name).join(", ")} before marking them unused.`);
+        return;
+      }
+    }
+    const next = applyBulkCircuitPatch(this.inventory, this.drafts, configuration, channels, patch);
+    this.drafts = next.drafts;
+    this.selectedChannels.clear();
+    this.error = "";
+    this.updateCircuitConfiguration(next.configuration);
+  }
+  async focusChannel(channel, field = "name") {
+    this.board = Math.floor((channel - 1) / 6);
+    this.search = "";
+    this.totalsOpen = false;
+    if (field !== "name") this.updateDraft(channel, { expanded: true });
+    this.requestUpdate();
+    await this.updateComplete;
+    const input = this.shadowRoot?.querySelector(`[aria-label="CT${channel} ${field}"]`);
+    const details = input?.closest("details");
+    if (details) details.open = true;
+    input?.focus();
+    input?.scrollIntoView?.({ block: "center" });
+  }
+  changeSearch(value) {
+    this.search = value;
+    const term = value.trim().toLowerCase();
+    if (term) {
+      const match = [...this.visibleDrafts()].find(([channel, draft]) => `ct${channel}` === term || String(channel) === term || draft.name.toLowerCase().includes(term));
+      if (match) this.board = Math.floor((match[0] - 1) / 6);
+    }
+    this.requestUpdate();
+  }
+  saveDraft(meterSaved = false) {
+    const source = this.sourceMeterConfiguration?.meter;
+    const key = this.storageKey();
+    if (!source || !key || this.previousDraft || !this.meterConfiguration) return;
+    const configuration = this.meterConfiguration.configuration;
+    const edited = !meterSaved && this.canonicalConfigurationChanged && JSON.stringify(configuration) !== JSON.stringify(source.configuration);
+    this.storageWarning = !writeDraft(key, {
+      source: source.source_sha256,
+      meter: edited ? configuration : null,
+      labels: this.labelChanges()
+    });
+  }
+  restoreDraft() {
+    const source = this.sourceMeterConfiguration?.meter;
+    if (!source || !this.meterConfiguration) return;
+    const draft = readDraft(this.storageKey(), source);
+    if (!draft) return;
+    if ("previous" in draft) {
+      this.previousDraft = draft;
+      return;
+    }
+    this.labelEdits = new Map(draft.labels.map(({ channel, name }) => [channel, name]));
+    if (draft.meter) {
+      const configuration = draft.meter;
+      this.packageOptions = { power_quality: configuration.power_quality, status_fields: configuration.status_fields };
+      this.packageOptionsTouched = JSON.stringify(this.packageOptions) !== JSON.stringify(this.sourcePackageOptions);
+      this.meterSettingsDraft = { ...configuration.meter, authoritative: true, warnings: source.warnings };
+      if (JSON.stringify(configuration.meter) !== JSON.stringify(source.configuration.meter)) this.meterProfileConfirmed = false;
+      this.updateCircuitConfiguration(configuration);
+      this.initializeInventory(this.meterConfiguration);
+    }
+    this.announcement = "Unsaved edits restored for this meter.";
+  }
+  previousDraftNotice() {
+    const draft = this.previousDraft;
+    if (!draft) return A;
+    return b`<aside class="warning-band" role="status">The saved configuration changed. Previous edits have not been applied.
+      <details><summary>Review previous draft</summary>
+        ${draft.previous ? b`<h3>${draft.previous.name}</h3>
+          <ul>${draft.previous.channels.map((ct) => b`<li>CT${ct.channel} · ${ct.name} · ${ct.role} · ${ct.model_id}</li>`)}</ul>
+          <details><summary>Settings and totals</summary><pre>${draft.previous.details}</pre></details>` : A}
+        ${draft.labels.map((item) => b`<div>Home Assistant · CT${item.channel} · ${item.name}</div>`)}
+      </details>
+      <button class="secondary" data-action="discard-stale" @click=${() => {
+      this.previousDraft = null;
+      writeDraft(this.storageKey(), null);
+      this.saveDraft();
+      this.requestUpdate();
+    }}>Discard previous draft</button></aside>`;
+  }
   updateDraft(channel, patch) {
+    if (this.labelOnly) {
+      if (patch.name === void 0) return;
+      const original = this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory?.channels[channel - 1]?.name;
+      if (patch.name === original) this.labelEdits.delete(channel);
+      else this.labelEdits.set(channel, patch.name);
+      this.saveDraft();
+      this.requestUpdate();
+      return;
+    }
     const current = this.drafts.get(channel);
     if (!current) return;
     this.drafts = new Map(this.drafts).set(channel, { ...current, ...patch });
-    if (Object.keys(patch).every((key) => key === "expanded")) return this.requestUpdate();
+    if (Object.keys(patch).every((key) => key === "expanded" || key === "technicalExpanded")) return this.requestUpdate();
     if (this.meterConfiguration && !this.labelOnly) {
       const draft = { ...current, ...patch };
       if (draft.preserveExistingGain && this.meterConfiguration.configuration.channels.find((item) => item.channel === channel)?.name === draft.name) return this.requestUpdate();
@@ -5671,6 +8090,8 @@ class CircuitSetupPanel extends i$2 {
       return;
     }
     this.meterConfiguration = { ...this.meterConfiguration, configuration };
+    this.saveDraft();
+    this.graphError = "";
     this.totalGraphPreview = null;
     this.totalGraphState = "pending";
     void this.refreshTotalGraph(configuration);
@@ -5700,7 +8121,7 @@ class CircuitSetupPanel extends i$2 {
     return Boolean(this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === "manage_with_helper" && !this.configurationInstalled || intent?.adopt_managed_totals || intent?.legacy_parent_decisions.length || this.existingConfigurationChoice !== "calibrate_only" && !this.labelOnly && this.canonicalConfigurationChanged && !reverted);
   }
   hasUnsupportedCalibrationChanges() {
-    if (this.calibrationInventory) return false;
+    if (this.calibrationInventory || this.skipCircuitChanges && this.completedWithoutChanges) return false;
     const meter = this.meterConfiguration;
     if (!meter) return false;
     const intent = meter.configuration.totals_change_intent;
@@ -5756,6 +8177,7 @@ class CircuitSetupPanel extends i$2 {
       return;
     }
     if (configuration.automatic_totals.some((item) => item.name !== void 0 && !item.name.trim())) {
+      this.graphError = "Enter a name for the suggested total.";
       this.totalGraphPreview = null;
       this.totalGraphState = "invalid";
       this.requestUpdate();
@@ -5807,6 +8229,7 @@ class CircuitSetupPanel extends i$2 {
       if (!current()) return;
       this.totalGraphPreview = null;
       this.totalGraphState = "invalid";
+      this.graphError = this.safeErrorMessage(error, "Could not check totals. Check circuit names, models and total sources, then retry.");
       if (["source_owned_totals", "generated_total_id_conflict"].includes(error.code ?? "")) this.fail(error, this.safeErrorMessage(error, ""));
     }
     this.requestUpdate();
@@ -5972,6 +8395,57 @@ class CircuitSetupPanel extends i$2 {
       }
     );
   }
+  async reviewLabels(replace = false) {
+    const api = this.api, deviceId = this.selectedDeviceId, meter = this.meterConfiguration;
+    if (!api || !deviceId || !meter || this.navigationBusy()) return;
+    const request = {
+      device_id: deviceId,
+      plan_id: meter.plan_id,
+      source_sha256: meter.source_sha256,
+      changes: this.labelChanges(),
+      replace_custom_names: replace
+    };
+    const generation = ++this.operationGeneration;
+    const current = () => this.ownsOperation(generation, api, deviceId);
+    this.pendingAction = "session";
+    this.requestUpdate();
+    await this.run(async () => {
+      const preview = await api.previewHaLabels(request);
+      if (!current()) return;
+      this.labelReview = { request, preview, results: null };
+      this.focusHeading = true;
+    }, "Could not verify these names. Check the meter connection and review the names again.", current);
+    if (!current()) return;
+    if (this.error) this.labelReview = null;
+    this.pendingAction = "";
+    this.requestUpdate();
+  }
+  async applyLabels() {
+    const review = this.labelReview, api = this.api, deviceId = this.selectedDeviceId;
+    if (!api || !deviceId || !review || this.navigationBusy() || review.results) return;
+    const generation = ++this.operationGeneration;
+    const current = () => this.ownsOperation(generation, api, deviceId);
+    this.pendingAction = "labels";
+    this.requestUpdate();
+    await this.run(async () => {
+      const results = await api.applyHaLabels(review.request, review.preview);
+      if (!current()) return;
+      review.results = results;
+      for (const { channel, name } of review.request.changes) {
+        const saved = results.filter((row) => row.channel === channel && row.state === "updated");
+        if (saved.some((row) => row.metric === "amps")) this.savedLabels.set(channel, name);
+        if (saved.length && !results.some((row) => row.channel === channel && row.state === "failed")) {
+          this.labelEdits.delete(channel);
+        }
+      }
+      this.saveDraft();
+      this.focusHeading = true;
+    }, "Could not confirm the saved names. Review the current sensor names before retrying.", current);
+    if (!current()) return;
+    if (this.error) this.labelReview = null;
+    this.pendingAction = "";
+    this.requestUpdate();
+  }
   async continueFromCt() {
     this.skipCircuitChanges = false;
     if (!this.api || !this.inventory || !this.selectedDeviceId || this.pendingAction) return;
@@ -5980,9 +8454,9 @@ class CircuitSetupPanel extends i$2 {
       return this.fail(new Error(), "Confirm that you reviewed used and unused channels and circuit roles before continuing.");
     }
     if (!this.labelOnly && this.meterConfiguration && this.hasCanonicalChanges()) return this.previewCanonicalConfiguration();
-    const changes = changesFromDrafts(this.inventory, this.drafts);
-    if (this.labelOnly && changes.length) {
-      const labels = changes.map(({ channel, name }) => ({ channel, name }));
+    const labels = this.labelChanges();
+    if (this.labelOnly && labels.length) {
+      if (this.meterConfiguration) return this.reviewLabels();
       const api = this.api;
       const deviceId = this.selectedDeviceId;
       const inventory = this.inventory;
@@ -5992,17 +8466,16 @@ class CircuitSetupPanel extends i$2 {
       await this.run(async () => {
         await api.setHaLabels(deviceId, inventory.plan_id, inventory.source_sha256, labels);
         if (!this.ownsOperation(generation, api, deviceId)) return;
-        this.inventory = { ...inventory, channels: inventory.channels.map((channel) => {
-          const changed = labels.find((item) => item.channel === channel.channel);
-          return changed ? { ...channel, name: changed.name } : channel;
-        }) };
+        labels.forEach(({ channel, name }) => this.savedLabels.set(channel, name));
+        this.labelEdits.clear();
+        this.saveDraft();
         this.announcement = "Home Assistant labels saved.";
       }, "Home Assistant labels could not be saved.", () => this.ownsOperation(generation, api, deviceId));
       this.pendingAction = "";
       if (this.error) return;
     }
     if (!this.labelOnly && this.meterConfiguration && this.hasCanonicalChanges()) return this.previewCanonicalConfiguration();
-    this.skipCircuitChanges = this.labelOnly && this.hasCanonicalChanges();
+    this.skipCircuitChanges = this.labelOnly && !!this.meterConfiguration && (this.canonicalConfigurationChanged || this.hasCanonicalChanges());
     this.navigate("calibration-plan");
   }
   async previewCanonicalConfiguration() {
@@ -6183,6 +8656,7 @@ class CircuitSetupPanel extends i$2 {
         } else if ((action === "install" || unchangedConfirmed) && transaction2.state === "verified") {
           this.configurationInstalled = action === "install";
           this.verifiedMeterConfiguration = null;
+          this.saveDraft(true);
           this.sourceMeterConfiguration = null;
           this.acceptInstalledDrafts();
           this.canonicalConfigurationChanged = false;
@@ -6223,6 +8697,7 @@ class CircuitSetupPanel extends i$2 {
       if (!fresh.capabilities.configuration_authoritative) throw new Error("Fresh configuration is not authoritative");
       this.packageOptionsTouched = false;
       this.setMeterConfiguration(fresh);
+      this.saveDraft(true);
       this.verifiedMeterConfiguration = this.configurationInstalled ? fresh : null;
       this.canonicalConfigurationChanged = false;
       this.error = "";
@@ -6310,6 +8785,12 @@ class CircuitSetupPanel extends i$2 {
         this.calibrationHandoff = this.transaction?.purpose === "save_calibration";
         this.transactionPurpose = this.transaction?.purpose ?? null;
         this.restartResult = active.verified_calibration;
+        if (this.overview && this.restartResult?.verification_id === this.homeHistory?.verification_id && !(this.session && this.restartResult?.source_handoff_available)) this.restartResult = null;
+        if (this.overview && this.transaction && ["verified", "rolled_back"].includes(this.transaction.state) && !this.restartResult?.source_handoff_available && !this.restartResult?.source_handoff_firmware_installed) {
+          this.transaction = null;
+          this.transactionPurpose = null;
+          this.calibrationHandoff = false;
+        }
         if (this.transaction) {
           this.navigate(resumeWorkflowRoute(this.workflowContext()));
           await this.subscribeTransaction(this.connectionGeneration);
@@ -6330,10 +8811,16 @@ class CircuitSetupPanel extends i$2 {
         if (this.session) {
           await this.refreshOffsetRecovery(api, generation, true);
           if (!this.ownsOperation(generation, api, deviceId)) return;
-          this.receiveGainSession(this.session, true);
-          this.navigate(resumeWorkflowRoute(this.workflowContext()));
-          await this.subscribeSession(this.connectionGeneration);
-          return;
+          if (this.overview && this.session.state === "verified" && !this.session.has_pending_calibration && !this.session.gain_recovery && !this.offsetRecoveryPending() && !this.restartResult) {
+            await api.closeSession(this.session.session_id);
+            if (!this.ownsOperation(generation, api, deviceId)) return;
+            this.session = null;
+          } else {
+            this.receiveGainSession(this.session, true);
+            this.navigate(resumeWorkflowRoute(this.workflowContext()));
+            await this.subscribeSession(this.connectionGeneration);
+            return;
+          }
         }
         const session2 = await api.startSession(deviceId, plan);
         if (!this.ownsOperation(generation, api, deviceId) || session2.device_id !== deviceId) return;
@@ -6391,12 +8878,7 @@ class CircuitSetupPanel extends i$2 {
       this.fail(new Error(), "Calibration session could not be closed. Summary remains available; retry Finish.");
       return;
     }
-    if (!this.session) {
-      this.selectDevice(null);
-      this.navigate("setup");
-      this.announcement = message;
-      return;
-    }
+    if (!this.session) return this.returnAfterFinish(message);
     const api = this.api;
     const deviceId = this.selectedDeviceId;
     const sessionId = this.session.session_id;
@@ -6407,10 +8889,7 @@ class CircuitSetupPanel extends i$2 {
       async () => {
         await api.closeSession(sessionId);
         if (!this.ownsOperation(generation, api, deviceId) || this.session?.session_id !== sessionId) return;
-        this.selectDevice(null);
-        this.pendingAction = "";
-        this.navigate("setup");
-        this.announcement = message;
+        await this.returnAfterFinish(message);
       },
       "Calibration session could not be closed. Summary remains available; retry Finish.",
       () => this.ownsOperation(generation, api, deviceId)
@@ -6852,6 +9331,7 @@ class CircuitSetupPanel extends i$2 {
             for (const { referenceId, value } of voltageReferences) {
               const results = await api.calibrateVoltage(sessionId, referenceId, value, true);
               if (!this.ownsOperation(generation, api, deviceId) || this.session?.session_id !== sessionId) return;
+              this.readings.tracker.markVoltageCompleted(results.map((result2) => result2.group_key), this.readings.snapshot);
               results.forEach((result2) => updated2.set(`voltage:${result2.group_key}`, result2));
               this.calibrationByTarget = new Map(updated2);
               this.requestUpdate();
@@ -6874,7 +9354,10 @@ class CircuitSetupPanel extends i$2 {
           );
           if (!this.ownsOperation(generation, api, deviceId) || this.session?.session_id !== sessionId) return;
           const updated = new Map(this.calibrationByTarget);
-          currentReferences.forEach((item) => updated.set(`current:${item.channel}`, result));
+          currentReferences.forEach((item) => {
+            this.readings.tracker.markCompleted(`current:${item.channel}`, this.readings.snapshot);
+            updated.set(`current:${item.channel}`, result);
+          });
           this.calibrationByTarget = updated;
           const session2 = await api.getSession(sessionId);
           if (!this.ownsOperation(generation, api, deviceId) || session2.session_id !== sessionId || session2.device_id !== deviceId) return;
@@ -6928,8 +9411,54 @@ class CircuitSetupPanel extends i$2 {
   voltageReferenceLabel(referenceId) {
     return (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references.find((reference) => reference.reference_id === referenceId)?.label ?? `${referenceId === "secondary" ? "Secondary" : "Main"} voltage (all boards)`;
   }
+  calibrationProgress() {
+    const volts = this.liveCalibration("voltage", true);
+    const amps = this.liveCalibration("current", true);
+    if (!volts || !amps) return void 0;
+    return { ...amps, progress: [...volts.progress ?? [], ...amps.progress ?? []] };
+  }
+  liveCalibration(target, summary = false) {
+    if (!this.overview || !this.topology) return void 0;
+    const voltageReferences = (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references ?? this.voltageReferenceIds().map((reference_id) => ({
+      reference_id,
+      label: this.voltageReferenceLabel(reference_id),
+      group_keys: this.referenceGroups(reference_id)
+    }));
+    const verified = /* @__PURE__ */ new Set();
+    for (const [key, result] of this.calibrationByTarget) {
+      const instance = result.gain_evidence?.instance_id;
+      if (instance && this.restartResult?.groups.some((group) => group.instance_id === instance)) verified.add(key);
+    }
+    const visual = buildCalibrationVisual({
+      target,
+      snapshot: this.readings.snapshot,
+      ctCount: this.topology.ct_count,
+      tracker: this.readings.tracker,
+      results: this.calibrationByTarget,
+      stability: this.stabilityByTarget,
+      currentReferences: this.currentReferences,
+      voltageReferences,
+      voltageValues: this.voltageReferences,
+      verified
+    });
+    if (summary) {
+      const finished = this.step === "summary";
+      const skipped = target === "current" ? this.currentSkipped : this.voltageSkipped;
+      const progress = visual.progress.map((item) => {
+        if (item.state !== "remaining" || !finished) return item;
+        if (skipped) return { ...item, state: "skipped" };
+        return { ...item, state: "unchanged" };
+      });
+      return { ...visual, measurements: [], progress };
+    }
+    const start = Math.floor((this.channel - 1) / 3) * 3;
+    return { ...visual, measurements: target === "current" ? visual.measurements.slice(start, start + 3) : visual.measurements.filter((_2, index) => this.voltageReferenceIds().includes(voltageReferences[index].reference_id)) };
+  }
+  referenceGroups(referenceId) {
+    return (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references.find((reference) => reference.reference_id === referenceId)?.group_keys ?? Array.from({ length: this.topology?.group_count ?? 2 }, (_2, index) => this.groupKey(index)).filter((_2, index) => this.topology?.voltage_layout !== "two_voltages" || index % 2 === (referenceId === "secondary" ? 1 : 0));
+  }
   voltageReferenceComplete(referenceId) {
-    const groups = (this.calibrationMeterSettings ?? this.meterSettingsDraft)?.voltage_references.find((reference) => reference.reference_id === referenceId)?.group_keys ?? Array.from({ length: this.topology?.group_count ?? 2 }, (_2, index) => this.groupKey(index)).filter((_2, index) => this.topology?.voltage_layout !== "two_voltages" || index % 2 === (referenceId === "secondary" ? 1 : 0));
+    const groups = this.referenceGroups(referenceId);
     return groups.every((group) => this.calibrationByTarget.get(`voltage:${group}`)?.state === "applied_pending_restart_verification");
   }
   voltageGroupKeys() {
@@ -7187,6 +9716,14 @@ class CircuitSetupPanel extends i$2 {
     this.requestUpdate();
   }
   stepBody() {
+    if (this.step === "ct" && this.labelReview) return labelReviewStep(this.labelReview, this.navigationBusy(), {
+      back: () => {
+        this.labelReview = null;
+        this.navigate("ct");
+      },
+      review: (replace) => void this.reviewLabels(replace),
+      apply: () => void this.applyLabels()
+    });
     if (this.step === "setup") return b`${setupDeviceStep({
       snapshot: this.setup,
       addonCount: this.addonCount,
@@ -7267,12 +9804,13 @@ class CircuitSetupPanel extends i$2 {
     );
     if (this.step === "ct" && this.inventory) return ctInventoryStep({
       inventory: this.inventory,
+      ...this.meterConfiguration ? { editor: this.editorState(), totalsOnly: this.totalsOpen, totalsFromHome: this.homeTotals } : {},
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
       board: this.board,
-      drafts: this.drafts,
-      actionLabel: this.labelOnly && changesFromDrafts(this.inventory, this.drafts).length ? "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
-      busyLabel: this.labelOnly ? "Saving Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
-      blockedReason: this.totalGraphState !== "ready" ? "Wait for valid totals before continuing." : !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
+      drafts: this.visibleDrafts(),
+      actionLabel: this.labelOnly && this.labelEdits.size ? this.meterConfiguration ? "Review Home Assistant names" : "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
+      busyLabel: this.labelOnly ? "Checking Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
+      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
       labelOnly: this.labelOnly,
       busy: this.pendingAction === "session",
       configuration: this.labelOnly ? null : this.meterConfiguration?.configuration ?? null,
@@ -7303,13 +9841,46 @@ class CircuitSetupPanel extends i$2 {
         this.board = board;
         this.requestUpdate();
       },
+      editorSearch: (value) => this.changeSearch(value),
+      toggleSelection: (channel) => {
+        if (!this.selectedChannels.delete(channel)) this.selectedChannels.add(channel);
+        this.requestUpdate();
+      },
+      fixChannel: (channel, field) => void this.focusChannel(channel, field),
+      undoChannel: (channel) => this.undoChannel(channel),
+      discardAll: () => this.discardEdits(),
+      applyBulk: (channels, patch) => this.applyBulk(channels, patch),
+      retryValidation: () => {
+        this.error = "";
+        this.totalGraphState = "pending";
+        this.requestUpdate();
+        void this.refreshTotalGraph(this.meterConfiguration.configuration);
+      },
+      openLive: () => {
+        this.liveFromCircuits = true;
+        this.surface = "live";
+        this.focusHeading = true;
+        this.requestUpdate();
+      },
+      openTotals: () => {
+        this.totalsOpen = true;
+        this.navigate("ct");
+      },
       update: (channel, patch) => this.updateDraft(channel, patch),
-      back: () => this.back(),
+      back: () => {
+        if (this.totalsOpen && this.homeTotals) this.showHome();
+        else if (this.totalsOpen) {
+          this.totalsOpen = false;
+          this.navigate("ct");
+        } else this.back();
+      },
       review: () => void this.continueFromCt(),
       updateConfiguration: (configuration) => this.updateCircuitConfiguration(configuration),
       disableChannel: (channel) => this.disableCircuit(channel),
       setLabelOnly: (value) => {
         this.labelOnly = value;
+        this.selectedChannels.clear();
+        this.search = "";
         this.requestUpdate();
       },
       ...this.hasCanonicalChanges() ? { skip: () => {
@@ -7337,6 +9908,7 @@ class CircuitSetupPanel extends i$2 {
       purpose: this.transaction?.purpose ?? (this.step === "save-calibration" ? "save_calibration" : "install_configuration"),
       status: this.transaction,
       configuration: this.meterConfiguration?.configuration ?? null,
+      sourceMeter: this.sourceMeterConfiguration?.meter ?? null,
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
       reviewBackBusy: this.pendingAction === "review-back",
       correctionPending: this.reviewCorrection !== null,
@@ -7373,7 +9945,8 @@ class CircuitSetupPanel extends i$2 {
       () => this.back(),
       this.workflowContext().configurationMode === "runtime_only",
       this.navigationBusy(),
-      () => void this.continueCalibrationPlan()
+      () => void this.continueCalibrationPlan(),
+      this.calibrationProgress()
     );
     if (this.step === "offset") return offsetStep({
       topology: this.topology,
@@ -7445,7 +10018,8 @@ class CircuitSetupPanel extends i$2 {
       () => void this.calibrate("voltage"),
       () => void this.reconnectSession(),
       () => void this.cancelSession(),
-      this.selectedVoltageReferences().length > 0 && this.gainTargetAllowed("voltage", this.selectedVoltageReferences().map((item) => item.referenceId))
+      this.selectedVoltageReferences().length > 0 && this.gainTargetAllowed("voltage", this.selectedVoltageReferences().map((item) => item.referenceId)),
+      this.liveCalibration("voltage")
     )}
       ${this.calibrationContinuation("voltage")}
        <footer class="action-footer offset-footer"><button class="secondary" ?disabled=${this.navigationBusy() || this.session?.gain_recovery} @click=${() => this.back()}>Back</button>
@@ -7483,7 +10057,8 @@ class CircuitSetupPanel extends i$2 {
       () => void this.reconnectSession(),
       () => void this.cancelSession(),
       this.navigationBusy(),
-      this.gainTargetAllowed("current", this.currentReferenceEntries().map((item) => String(item.channel)))
+      this.gainTargetAllowed("current", this.currentReferenceEntries().map((item) => String(item.channel))),
+      this.liveCalibration("current")
     )}
       ${this.calibrationContinuation("current")}
        <footer class="action-footer offset-footer"><button class="secondary" ?disabled=${this.navigationBusy() || this.session?.gain_recovery} @click=${() => this.back()}>Back</button>
@@ -7559,6 +10134,8 @@ class CircuitSetupPanel extends i$2 {
     </section>`;
   }
   render() {
+    if (this.surface === "live" && this.topology) return this.renderReadings();
+    if (this.surface === "home" && this.overview) return this.renderHome();
     const context = this.workflowContext();
     const phases = workflowPhases(context, this.step);
     const activePhase = phases.find((phase) => phase.status === "current");
@@ -7584,7 +10161,7 @@ class CircuitSetupPanel extends i$2 {
       configurationInstalled: this.configurationInstalled,
       restart: this.restartResult,
       verifiedConfiguration: this.verifiedMeterConfiguration !== null
-    }).heading : ROUTE_LABELS[this.step]}</h1>
+    }).heading : this.labelReview && this.step === "ct" ? "Home Assistant names" : this.totalsOpen ? "Manage totals" : ROUTE_LABELS[this.step]}</h1>
           ${substeps.length ? b`<nav class="calibration-subprogress" aria-label="Calibration progress"><ol>
             ${substeps.map((substep, index) => b`<li class=${substep.status}
               aria-current=${substep.status === "current" ? "step" : A}>
@@ -7592,12 +10169,15 @@ class CircuitSetupPanel extends i$2 {
             </li>`)}
           </ol></nav>` : A}
           ${this.error ? b`<div class="error-panel" role="alert" tabindex="-1"><strong>${this.error}</strong></div>` : A}
+          ${this.previousDraftNotice()}
+          ${this.storageWarning ? b`<p class="warning-band" role="status">Tab storage is unavailable. Keep this panel open until you save your edits.</p>` : A}
           ${this.totalsIntentNeedsResolution() || this.hasUnsupportedCalibrationChanges() && (this.session?.has_pending_calibration || this.restartResult) && ["restart", "save-calibration", "summary"].includes(this.step) ? b`<button class="secondary"
               ?disabled=${Boolean(this.pendingAction)} @click=${() => this.discardUnsupportedCalibrationChanges()}>Discard local configuration choices and continue calibration</button>` : A}
           ${this.transaction?.state === "verified" && (this.configurationInstalled && this.transaction.full_meter_configuration_verified || this.transaction.redacted_diff === "" && this.transaction.progress.includes("metadata_persisted")) && !this.verifiedMeterConfiguration && this.configurationMode !== "runtime_only" ? b`<button class="secondary"
               ?disabled=${this.totalGraphState === "pending"} @click=${() => void this.refreshInstalledConfiguration()}>Retry totals inventory refresh</button>` : A}
           ${this.topology && this.step !== "setup" ? b`<p class="info-band selected-meter" role="status"><strong>${this.setup?.devices.find((device2) => device2.entry_id === this.selectedDeviceId)?.title ?? "Selected meter"}</strong> · ${this.topology.ct_count} CTs · Hardware checked</p>` : A}
           ${this.stepBody()}
+          ${this.step === "summary" && (this.completedWithoutChanges || this.calibrationByTarget.size) ? visualCalibration(this.calibrationProgress()) : A}
           ${!["setup", "legacy-review", "meter", "voltage", "current", "summary"].includes(this.step) ? technicalDetails(this.topology, this.session, this.transaction, this.stabilityByTarget, this.calibrationByTarget, this.restartResult, this.completedWithoutChanges) : A}
           <div class="sr-status" role="status" aria-live="polite">${this.announcement}</div>
         </main>
