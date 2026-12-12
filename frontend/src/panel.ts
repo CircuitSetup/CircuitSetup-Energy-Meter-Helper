@@ -1,6 +1,7 @@
 import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 
 import { HelperApi, type HomeAssistant } from "./api";
+import { draftKey, readDraft, writeDraft, type DraftRecord, type LabelChange } from "./draft-session";
 import { buildInstallStep, canLeaveTransaction } from "./components/build-install-step";
 import { calibrationPlanStep } from "./components/calibration-plan-step";
 import { changesFromDrafts, circuitConfigurationIsValid, ctInventoryStep, type CtDraft } from "./components/ct-inventory-step";
@@ -207,6 +208,12 @@ export class CircuitSetupPanel extends LitElement {
     meterNominalVoltageTouched: Set<string>;
   } | null = null;
   private labelOnly = false;
+  private savedLabels = new Map<number, string>();
+  private labelEdits = new Map<number, string>();
+  private previousDraft: DraftRecord | null = null;
+  private originalDrafts = new Map<number, CtDraft>();
+  private storageWarning = false;
+  private graphError = "";
   private error = "";
   private announcement = "";
   private firmwareIndex: FirmwareIndex | null = null;
@@ -529,6 +536,13 @@ export class CircuitSetupPanel extends LitElement {
     this.reviewCorrection = null;
     this.session = null;
     this.drafts = new Map();
+    this.labelOnly = false;
+    this.labelEdits.clear();
+    this.savedLabels.clear();
+    this.originalDrafts.clear();
+    this.previousDraft = null;
+    this.storageWarning = false;
+    this.graphError = "";
     this.meterSettingsDraft = null;
     this.meterConfiguration = null;
     this.verifiedMeterConfiguration = null;
@@ -1005,9 +1019,10 @@ export class CircuitSetupPanel extends LitElement {
       && this.existingConfigurationChoice === null
       && (this.session || this.calibrationHandoff || this.restartResult)) this.existingConfigurationChoice = "calibrate_only";
     if (!this.transaction && !this.session && !this.restartResult) {
+      this.restoreDraft();
       if (!this.error && !topologyMismatch(this.topology)) {
         if (this.configurationMode === "runtime_only") this.navigate("calibration-plan");
-        else if (this.meterConfiguration) { this.initializeInventory(this.meterConfiguration); this.navigate(this.configurationMode === "legacy_editable" ? "legacy-review" : "meter"); }
+        else if (this.meterConfiguration) this.navigate(this.configurationMode === "legacy_editable" ? "legacy-review" : "meter");
       }
       return;
     }
@@ -1237,6 +1252,7 @@ export class CircuitSetupPanel extends LitElement {
     this.meterFrequencyTouched = false;
     this.meterNominalVoltageTouched = new Set();
     this.initializeInventory(this.meterConfiguration);
+    this.originalDrafts = new Map(this.drafts);
     if (JSON.stringify(this.meterConfiguration.configuration) !== JSON.stringify(configuration.configuration)) {
       this.totalGraphState = "pending";
       void this.refreshTotalGraph(this.meterConfiguration.configuration);
@@ -1325,7 +1341,83 @@ export class CircuitSetupPanel extends LitElement {
     this.announcement = "Live CT data reloaded. Review the preserved changes again.";
   }
 
+  private storageKey(): string | null {
+    return draftKey(this.hass?.user?.id, this.panel?.config.entry_id, this.selectedDeviceId);
+  }
+
+  private labelChanges(): LabelChange[] {
+    return Array.from(this.labelEdits, ([channel, name]) => ({ channel, name: name.trim() }));
+  }
+
+  private visibleDrafts(): Map<number, CtDraft> {
+    if (!this.labelOnly) return this.drafts;
+    return new Map(Array.from(this.drafts, ([channel, draft]) => [channel, {
+      ...draft, name: this.labelEdits.get(channel) ?? this.savedLabels.get(channel)
+        ?? this.originalDrafts.get(channel)?.name ?? this.inventory!.channels[channel - 1]!.name,
+    }]));
+  }
+
+  private saveDraft(meterSaved = false): void {
+    const source = this.sourceMeterConfiguration?.meter;
+    const key = this.storageKey();
+    if (!source || !key || this.previousDraft || !this.meterConfiguration) return;
+    const configuration = this.meterConfiguration.configuration;
+    const edited = !meterSaved && this.canonicalConfigurationChanged
+      && JSON.stringify(configuration) !== JSON.stringify(source.configuration);
+    this.storageWarning = !writeDraft(key, {source: source.source_sha256,
+      meter: edited ? configuration : null, labels: this.labelChanges()});
+  }
+
+  private restoreDraft(): void {
+    const source = this.sourceMeterConfiguration?.meter;
+    if (!source || !this.meterConfiguration) return;
+    const draft = readDraft(this.storageKey(), source);
+    if (!draft) return;
+    if (draft.source !== source.source_sha256) {
+      this.previousDraft = draft;
+      return;
+    }
+    this.labelEdits = new Map(draft.labels.map(({channel,name}) => [channel,name]));
+    if (draft.meter) {
+      const configuration = draft.meter;
+      this.packageOptions = {power_quality: configuration.power_quality, status_fields: configuration.status_fields};
+      this.packageOptionsTouched = JSON.stringify(this.packageOptions) !== JSON.stringify(this.sourcePackageOptions);
+      this.meterSettingsDraft = { ...configuration.meter, authoritative: true, warnings: source.warnings };
+      if (JSON.stringify(configuration.meter) !== JSON.stringify(source.configuration.meter)) this.meterProfileConfirmed = false;
+      this.updateCircuitConfiguration(configuration);
+      this.initializeInventory(this.meterConfiguration);
+    }
+    this.announcement = "Unsaved edits restored for this meter.";
+  }
+
+  private previousDraftNotice(): TemplateResult | typeof nothing {
+    const draft = this.previousDraft;
+    if (!draft) return nothing;
+    return html`<aside class="warning-band" role="status">The saved configuration changed. Previous edits have not been applied.
+      <details><summary>Review previous draft</summary>
+        ${draft.meter ? html`<h3>${draft.meter.meter.friendly_name}</h3>
+          <ul>${draft.meter.channels.map(ct => html`<li>CT${ct.channel} · ${ct.name} · ${ct.role} · ${ct.model_id}</li>`)}</ul>
+          <details><summary>Settings and totals</summary><pre>${JSON.stringify(draft.meter, null, 2)}</pre></details>` : nothing}
+        ${draft.labels.map(item => html`<div>Home Assistant · CT${item.channel} · ${item.name}</div>`)}
+      </details>
+      <button class="secondary" data-action="discard-stale" @click=${() => {
+        this.previousDraft = null;
+        writeDraft(this.storageKey(), null);
+        this.saveDraft();
+        this.requestUpdate();
+      }}>Discard previous draft</button></aside>`;
+  }
+
   private updateDraft(channel: number, patch: Partial<CtDraft>): void {
+    if (this.labelOnly) {
+      if (patch.name === undefined) return;
+      const original = this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory?.channels[channel - 1]?.name;
+      if (patch.name === original) this.labelEdits.delete(channel);
+      else this.labelEdits.set(channel, patch.name);
+      this.saveDraft();
+      this.requestUpdate();
+      return;
+    }
     const current = this.drafts.get(channel);
     if (!current) return;
     this.drafts = new Map(this.drafts).set(channel, { ...current, ...patch });
@@ -1353,6 +1445,8 @@ export class CircuitSetupPanel extends LitElement {
     this.canonicalConfigurationChanged ||= changed;
     if (unchanged) { this.requestUpdate(); return; }
     this.meterConfiguration = { ...this.meterConfiguration, configuration };
+    this.saveDraft();
+    this.graphError = "";
     this.totalGraphPreview = null;
     this.totalGraphState = "pending";
     void this.refreshTotalGraph(configuration);
@@ -1434,6 +1528,7 @@ export class CircuitSetupPanel extends LitElement {
     if (!this.api || !this.selectedDeviceId || !this.meterConfiguration?.capabilities.configuration_authoritative
       || this.configurationMode === "runtime_only") { this.totalGraphState = "invalid"; return; }
     if (configuration.automatic_totals.some((item) => item.name !== undefined && !item.name.trim())) {
+      this.graphError = "Enter a name for the suggested total.";
       this.totalGraphPreview = null;
       this.totalGraphState = "invalid";
       this.requestUpdate();
@@ -1470,6 +1565,7 @@ export class CircuitSetupPanel extends LitElement {
       if (!current()) return;
       this.totalGraphPreview = null;
       this.totalGraphState = "invalid";
+      this.graphError = this.safeErrorMessage(error, "Could not check totals. Check circuit names, models and total sources, then retry.");
       if (["source_owned_totals", "generated_total_id_conflict"].includes((error as WsError).code ?? "")) this.fail(error, this.safeErrorMessage(error, ""));
     }
     this.requestUpdate();
@@ -1637,9 +1733,8 @@ export class CircuitSetupPanel extends LitElement {
       return this.fail(new Error(), "Confirm that you reviewed used and unused channels and circuit roles before continuing.");
     }
     if (!this.labelOnly && this.meterConfiguration && this.hasCanonicalChanges()) return this.previewCanonicalConfiguration();
-    const changes = changesFromDrafts(this.inventory, this.drafts);
-    if (this.labelOnly && changes.length) {
-      const labels = changes.map(({ channel, name }) => ({ channel, name }));
+    const labels = this.labelChanges();
+    if (this.labelOnly && labels.length) {
       const api = this.api; const deviceId = this.selectedDeviceId; const inventory = this.inventory;
       const generation = ++this.operationGeneration;
       this.pendingAction = "session";
@@ -1647,10 +1742,9 @@ export class CircuitSetupPanel extends LitElement {
       await this.run(async () => {
         await api.setHaLabels(deviceId, inventory.plan_id, inventory.source_sha256, labels);
         if (!this.ownsOperation(generation, api, deviceId)) return;
-        this.inventory = { ...inventory, channels: inventory.channels.map((channel) => {
-          const changed = labels.find((item) => item.channel === channel.channel);
-          return changed ? { ...channel, name: changed.name } : channel;
-        }) };
+        labels.forEach(({channel,name}) => this.savedLabels.set(channel,name));
+        this.labelEdits.clear();
+        this.saveDraft();
         this.announcement = "Home Assistant labels saved.";
       }, "Home Assistant labels could not be saved.", () => this.ownsOperation(generation, api, deviceId));
       this.pendingAction = "";
@@ -1823,6 +1917,7 @@ export class CircuitSetupPanel extends LitElement {
       } else if ((action === "install" || unchangedConfirmed) && transaction.state === "verified") {
         this.configurationInstalled = action === "install";
         this.verifiedMeterConfiguration = null;
+        this.saveDraft(true);
         this.sourceMeterConfiguration = null;
         this.acceptInstalledDrafts();
         this.canonicalConfigurationChanged = false;
@@ -2807,10 +2902,10 @@ export class CircuitSetupPanel extends LitElement {
     if (this.step === "ct" && this.inventory) return ctInventoryStep({ inventory: this.inventory,
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
       board: this.board,
-      drafts: this.drafts,
-      actionLabel: this.labelOnly && changesFromDrafts(this.inventory, this.drafts).length ? "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
+      drafts: this.visibleDrafts(),
+      actionLabel: this.labelOnly && this.labelEdits.size ? "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
       busyLabel: this.labelOnly ? "Saving Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
-      blockedReason: this.totalGraphState !== "ready" ? "Wait for valid totals before continuing." : !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
+      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
       labelOnly: this.labelOnly,
       busy: this.pendingAction === "session",
       configuration: this.labelOnly ? null : this.meterConfiguration?.configuration ?? null,
@@ -2997,6 +3092,8 @@ export class CircuitSetupPanel extends LitElement {
             </li>`)}
           </ol></nav>` : nothing}
           ${this.error ? html`<div class="error-panel" role="alert" tabindex="-1"><strong>${this.error}</strong></div>` : nothing}
+          ${this.previousDraftNotice()}
+          ${this.storageWarning ? html`<p class="warning-band" role="status">Tab storage is unavailable. Keep this panel open until you save your edits.</p>` : nothing}
           ${this.totalsIntentNeedsResolution() || this.hasUnsupportedCalibrationChanges() && (this.session?.has_pending_calibration || this.restartResult)
             && ["restart", "save-calibration", "summary"].includes(this.step) ? html`<button class="secondary"
               ?disabled=${Boolean(this.pendingAction)} @click=${() => this.discardUnsupportedCalibrationChanges()}>Discard local configuration choices and continue calibration</button>` : nothing}
