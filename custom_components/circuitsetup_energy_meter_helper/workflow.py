@@ -1402,7 +1402,10 @@ class EntryWorkflow:
                     binding = bind_native_meter(catalog, topology_from_native(device.project_name))
             except ValueError:
                 pass
-        return readings_snapshot(device_id, api, channels, binding, now=monotonic())
+        return readings_snapshot(
+            device_id, api, channels, binding, now=monotonic(),
+            update_interval_s=plan.inventory.configuration.meter.update_interval_s if plan is not None else 5,
+        )
 
     def subscribe_meter_readings(self, device_id: str, callback: Callable[[Any], None]) -> Callable[[], None]:
         """Poll a bounded cache snapshot; disconnecting the browser cancels its task."""

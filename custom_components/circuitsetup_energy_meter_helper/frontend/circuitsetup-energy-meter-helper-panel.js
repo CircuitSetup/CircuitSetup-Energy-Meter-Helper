@@ -2082,6 +2082,15 @@ function writeDraft(key, draft) {
     return false;
   }
 }
+function quarantine({ meter, labels }) {
+  if (!meter) return { labels, previous: null };
+  if (typeof meter.meter?.friendly_name !== "string" || !Array.isArray(meter.channels) || meter.channels.length < 6 || meter.channels.length > 42 || meter.channels.length % 6 !== 0 || meter.channels.some((ct, index) => ct?.channel !== index + 1 || typeof ct.name !== "string" || typeof ct.role !== "string" || typeof ct.model_id !== "string")) return null;
+  return { labels, previous: {
+    name: meter.meter.friendly_name,
+    channels: meter.channels.map(({ channel, name, role, model_id }) => ({ channel, name, role, model_id })),
+    details: JSON.stringify(meter, null, 2)
+  } };
+}
 function readDraft(key, source) {
   if (!key) return null;
   try {
@@ -2090,6 +2099,8 @@ function readDraft(key, source) {
     const item = JSON.parse(raw);
     HelperApi.assertPublicPayload(item);
     if (!/^[a-f0-9]{64}$/.test(item.source) || !Array.isArray(item.labels) || item.labels.length > 42 || item.labels.some(({ channel, name }) => !Number.isInteger(channel) || channel < 1 || channel > 42 || typeof name !== "string") || new Set(item.labels.map((x2) => x2.channel)).size !== item.labels.length) return null;
+    if (item.source !== source.source_sha256) return quarantine(item);
+    if (item.labels.some((item2) => item2.channel > source.topology.ct_count)) return null;
     if (item.meter) {
       const base = source.configuration;
       const meter = {
@@ -7961,7 +7972,7 @@ class CircuitSetupPanel extends i$2 {
     if (!source || !this.meterConfiguration) return;
     const draft = readDraft(this.storageKey(), source);
     if (!draft) return;
-    if (draft.source !== source.source_sha256) {
+    if ("previous" in draft) {
       this.previousDraft = draft;
       return;
     }
@@ -7982,9 +7993,9 @@ class CircuitSetupPanel extends i$2 {
     if (!draft) return A;
     return b`<aside class="warning-band" role="status">The saved configuration changed. Previous edits have not been applied.
       <details><summary>Review previous draft</summary>
-        ${draft.meter ? b`<h3>${draft.meter.meter.friendly_name}</h3>
-          <ul>${draft.meter.channels.map((ct) => b`<li>CT${ct.channel} · ${ct.name} · ${ct.role} · ${ct.model_id}</li>`)}</ul>
-          <details><summary>Settings and totals</summary><pre>${JSON.stringify(draft.meter, null, 2)}</pre></details>` : A}
+        ${draft.previous ? b`<h3>${draft.previous.name}</h3>
+          <ul>${draft.previous.channels.map((ct) => b`<li>CT${ct.channel} · ${ct.name} · ${ct.role} · ${ct.model_id}</li>`)}</ul>
+          <details><summary>Settings and totals</summary><pre>${draft.previous.details}</pre></details>` : A}
         ${draft.labels.map((item) => b`<div>Home Assistant · CT${item.channel} · ${item.name}</div>`)}
       </details>
       <button class="secondary" data-action="discard-stale" @click=${() => {

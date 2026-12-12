@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import "../src/index";
 import type { HomeAssistant } from "../src/api";
+import { draftKey, writeDraft } from "../src/draft-session";
 import type { CircuitSetupPanel } from "../src/panel";
 import { activeCalibrationHandoffScenario, activeConfigurationTransactionScenario, meterResponse } from "./workflow-scenarios";
 import { render } from "lit";
@@ -291,4 +292,30 @@ it("keeps missing Home Assistant names local and shows the channel-specific prob
   expect(root.querySelector(".editor-validation")?.textContent).toContain("64");
   expect(root.querySelector(".ct-field-error")?.textContent).toContain("CT1");
   expect(root.querySelector<HTMLButtonElement>(".action-footer .primary")?.disabled).toBe(true);
+});
+
+it("quarantines CT42 and HA edits before checking the new six-channel topology", async () => {
+  const config = meterResponse().configuration;
+  config.channels = Array.from({length:42},(_,index) => ({
+    ...config.channels[index%6]!, channel:index+1, name:index===41 ? "Pond pump" : "CT"+(index+1),
+  }));
+  config.power_quality = config.status_fields = new Array(7).fill(false);
+  config.default_totals.boards = Array.from({length:7},(_,board_index)=>({
+    board_index,outputs:{...config.default_totals.overall},
+  }));
+  config.meter.voltage_references[0]!.group_keys = Array.from({length:14},(_,index) =>
+    (index<2?"main":"addon"+Math.floor(index/2))+"_"+(index%2+1));
+  const key = draftKey("alice","helper","meter-1")!;
+  expect(writeDraft(key,{source:"a".repeat(64),meter:config,labels:[{channel:42,name:"Garden pump"}]})).toBe(true);
+  const original=sessionStorage.getItem(key);
+  const root=await mount("alice","b",{get_meter_overview:overview});
+  expect(root.textContent).toContain("Review previous draft");
+  expect(root.textContent).toContain("Pond pump");
+  expect(root.textContent).toContain("Home Assistant · CT42 · Garden pump");
+  expect(root.querySelector<HTMLButtonElement>("[data-action=edit-circuits]")?.disabled).toBe(true);
+  expect(sessionStorage.getItem(key)).toBe(original);
+  await click(root,"[data-action=discard-stale]");
+  await click(root,"[data-action=edit-circuits]");
+  expect(name(root).value).toBe("CT1");
+  expect(sessionStorage.getItem(key)).toBeNull();
 });

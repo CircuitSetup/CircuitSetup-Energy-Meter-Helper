@@ -2,7 +2,7 @@ import { LitElement, html, nothing, type PropertyValues, type TemplateResult } f
 
 import { HelperApi, type HomeAssistant, type MeterOverview } from "./api";
 import { labelReviewStep, type LabelReview } from "./components/label-review";
-import { draftKey, readDraft, writeDraft, type DraftRecord, type LabelChange } from "./draft-session";
+import { draftKey, readDraft, writeDraft, type PreviousDraft, type LabelChange } from "./draft-session";
 import { meterHome, meterStyles, type HomeAction } from "./components/meter-home";
 import { buildInstallStep, canLeaveTransaction } from "./components/build-install-step";
 import "./components/live-readings";
@@ -228,7 +228,7 @@ export class CircuitSetupPanel extends LitElement {
   private labelOnly = false;
   private savedLabels = new Map<number, string>();
   private labelEdits = new Map<number, string>();
-  private previousDraft: DraftRecord | null = null;
+  private previousDraft: PreviousDraft | null = null;
   private originalDrafts = new Map<number, CtDraft>();
   private storageWarning = false;
   private graphError = "";
@@ -1659,7 +1659,7 @@ export class CircuitSetupPanel extends LitElement {
     if (!source || !this.meterConfiguration) return;
     const draft = readDraft(this.storageKey(), source);
     if (!draft) return;
-    if (draft.source !== source.source_sha256) {
+    if ("previous" in draft) {
       this.previousDraft = draft;
       return;
     }
@@ -1681,9 +1681,9 @@ export class CircuitSetupPanel extends LitElement {
     if (!draft) return nothing;
     return html`<aside class="warning-band" role="status">The saved configuration changed. Previous edits have not been applied.
       <details><summary>Review previous draft</summary>
-        ${draft.meter ? html`<h3>${draft.meter.meter.friendly_name}</h3>
-          <ul>${draft.meter.channels.map(ct => html`<li>CT${ct.channel} · ${ct.name} · ${ct.role} · ${ct.model_id}</li>`)}</ul>
-          <details><summary>Settings and totals</summary><pre>${JSON.stringify(draft.meter, null, 2)}</pre></details>` : nothing}
+        ${draft.previous ? html`<h3>${draft.previous.name}</h3>
+          <ul>${draft.previous.channels.map(ct => html`<li>CT${ct.channel} · ${ct.name} · ${ct.role} · ${ct.model_id}</li>`)}</ul>
+          <details><summary>Settings and totals</summary><pre>${draft.previous.details}</pre></details>` : nothing}
         ${draft.labels.map(item => html`<div>Home Assistant · CT${item.channel} · ${item.name}</div>`)}
       </details>
       <button class="secondary" data-action="discard-stale" @click=${() => {

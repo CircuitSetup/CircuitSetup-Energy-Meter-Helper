@@ -29,7 +29,31 @@ export function writeDraft(key: string | null, draft: DraftRecord | null): boole
   }
 }
 
-export function readDraft(key: string | null, source: MeterConfiguration): DraftRecord | null {
+// Keep old-source records display-only. Their CTs, references and total IDs may
+// no longer exist, so they must never be used as a request for the current plan.
+export interface PreviousDraft {
+  readonly labels: LabelChange[];
+  readonly previous: {
+    name: string;
+    channels: Array<{ channel: number; name: string; role: string; model_id: string }>;
+    details: string;
+  } | null;
+}
+
+function quarantine({meter, labels}: DraftRecord): PreviousDraft | null {
+  if (!meter) return {labels, previous: null};
+  if (typeof meter.meter?.friendly_name !== "string" || !Array.isArray(meter.channels)
+    || meter.channels.length < 6 || meter.channels.length > 42 || meter.channels.length % 6 !== 0
+    || meter.channels.some((ct, index) => ct?.channel !== index + 1 || typeof ct.name !== "string"
+      || typeof ct.role !== "string" || typeof ct.model_id !== "string")) return null;
+  return {labels, previous: {
+    name: meter.meter.friendly_name,
+    channels: meter.channels.map(({channel, name, role, model_id}) => ({channel, name, role, model_id})),
+    details: JSON.stringify(meter, null, 2),
+  }};
+}
+
+export function readDraft(key: string | null, source: MeterConfiguration): DraftRecord | PreviousDraft | null {
   if (!key) return null;
   try {
     const raw = sessionStorage.getItem(key);
@@ -40,6 +64,8 @@ export function readDraft(key: string | null, source: MeterConfiguration): Draft
         item.labels.length > 42 || item.labels.some(({channel,name}) =>
           !Number.isInteger(channel) || channel < 1 || channel > 42 || typeof name !== "string") ||
         new Set(item.labels.map(x => x.channel)).size !== item.labels.length) return null;
+    if (item.source !== source.source_sha256) return quarantine(item);
+    if (item.labels.some(item => item.channel > source.topology.ct_count)) return null;
     if (item.meter) {
       const base = source.configuration;
       const meter = {
