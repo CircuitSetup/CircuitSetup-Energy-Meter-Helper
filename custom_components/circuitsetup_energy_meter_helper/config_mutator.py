@@ -250,6 +250,10 @@ def _build_ct_mutation(
         requests,
         document.substitutions,
         phase_channels,
+        installed_power_quality=(
+            package_options_from_document(document, topology)["power_quality"]
+            if package_options is not None else None
+        ),
     )
     proposed_document = ESPHomeConfigDocument.parse(proposed_content)
     CTInventory.from_document(proposed_document, topology, catalog, snapshot.sha256)
@@ -860,6 +864,10 @@ def build_calibrated_gain_mutation(
         topology,
         requests,
         document.substitutions,
+        installed_power_quality=(
+            package_options_from_document(document, topology)["power_quality"]
+            if package_options is not None else None
+        ),
     )
     try:
         from .voltage_gains import apply_voltage_gain_changes
@@ -940,40 +948,6 @@ def _verified_offset_tables(
         _gain_group_address(instance_id, topology)
         tables[instance_id] = table
     return tables
-
-
-def _calibrated_gain_snippet(
-    verified: VerifiedCalibrationRecord,
-    addressed: list[tuple[str, int, int, tuple[int, int, int]]],
-    unsafe_voltage_keys: set[int],
-) -> str:
-    lines = ["substitutions:"]
-    group_by_id = {group.instance_id: group for group in verified.groups}
-    for instance_id, first_channel, _, _ in addressed:
-        for offset, (_, current_gain) in enumerate(
-            group_by_id[instance_id].phase_gains
-        ):
-            lines.append(f"  current_cal_ct{first_channel + offset}: {current_gain}")
-    voltage_values = {
-        group_index: {
-            gain
-            for _, _, candidate_index, gains in addressed
-            if candidate_index == group_index
-            for gain in gains
-        }
-        for group_index in (1, 2)
-    }
-    for group_index, gains in voltage_values.items():
-        if gains and group_index not in unsafe_voltage_keys:
-            lines.append(f"  voltage_cal{group_index}: {next(iter(gains))}")
-    lines.append("sensor:")
-    for instance_id, _, group_index, voltage_gains in addressed:
-        if group_index not in unsafe_voltage_keys:
-            continue
-        lines.append(f"  - id: !extend {instance_id}")
-        for phase, gain in zip("abc", voltage_gains, strict=True):
-            lines.extend((f"    phase_{phase}:", f"      gain_voltage: {gain}"))
-    return "\n".join(lines) + "\n"
 
 
 def build_offset_table_mutation(
@@ -1144,17 +1118,19 @@ def _apply_reporting_multipliers(
     requests: tuple[CTChangeRequest, ...],
     substitutions: Mapping[str, ConfigScalar],
     phase_channels: Mapping[int, tuple[bool, float]] | None = None,
+    *,
+    installed_power_quality: tuple[bool, ...] | None = None,
 ) -> str:
     from .config_blocks import render_phase_overrides, replace_managed_block
 
-    if not requests and phase_channels is None:
+    if not requests and phase_channels is None and installed_power_quality is None:
         return content
     has_phase_overrides = _PHASE_OVERRIDE_START in content
     document = ESPHomeConfigDocument.parse(content)
     package_options = package_options_from_document(document, topology)
     power_quality = package_options["power_quality"]
     parsed_channels = _read_phase_channel_states(
-        content, topology, substitutions, power_quality
+        content, topology, substitutions, installed_power_quality or power_quality
     )
     channels = {
         channel: (state.enabled, state.multiplier)
@@ -1751,11 +1727,11 @@ def _read_phase_channel_states(
                     _phase_override_lines(False, 1, False) + legacy_unused
                     if multiplier == 1 else ()
                 )
-                if body in {unused, legacy_unused, legacy_internal} and unused != enabled:
-                    state = _PhaseChannelState(False, multiplier)
-                    break
                 if body in {legacy, enabled, legacy_enabled}:
                     state = _PhaseChannelState(True, multiplier)
+                    break
+                if body in {unused, legacy_unused, legacy_internal} and unused != enabled:
+                    state = _PhaseChannelState(False, multiplier)
                     break
             if state is None:
                 raise ConfigMutationError(

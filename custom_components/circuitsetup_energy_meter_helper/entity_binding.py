@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -126,7 +127,27 @@ class OffsetControlCapability:
 class ChannelBinding:
     channel: int
     reference_current: BoundEntity
-    current_sensor: BoundEntity
+    current_sensor: BoundEntity | None
+    verified_name: str | None = None
+
+    def has_confirmed_identity(self) -> bool:
+        """Pair each reference with its physical sensor or a verified installed name."""
+        if has_conflicting_channel_identity(self.reference_current):
+            return False
+        if self.current_sensor is None:
+            return True  # Disabled phases are zeroed but cannot be calibrated.
+        sensor = self.current_sensor.descriptor
+        reference = self.reference_current.descriptor
+        name = sensor.name.removesuffix(" Amps")
+        return (
+            sensor.device_id == reference.device_id
+            and not has_conflicting_channel_identity(self.current_sensor)
+            and reference.name == f"{name} Ref Current"
+            and (
+                sensor.object_id.casefold() in {f"ct{self.channel}amps", f"ct{self.channel}_amps"}
+                or name == self.verified_name
+            )
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +158,7 @@ class GroupBinding:
     run_gain: BoundEntity
     restore_gain: BoundEntity
     voltage_sensors: tuple[BoundEntity, BoundEntity, BoundEntity]
-    current_sensors: tuple[BoundEntity, BoundEntity, BoundEntity]
+    current_sensors: tuple[BoundEntity | None, BoundEntity | None, BoundEntity | None]
 
     @property
     def references(self) -> tuple[BoundEntity, ...]:
@@ -153,7 +174,7 @@ class GroupBinding:
             *self.references,
             *self.buttons,
             *self.voltage_sensors,
-            *self.current_sensors,
+            *(sensor for sensor in self.current_sensors if sensor is not None),
         )
 
 
@@ -221,6 +242,8 @@ class MeterBinding:
             self.topology,
             substitutions,
             stored_mapping=self.semantic_mapping,
+            enabled_channels={item.channel for item in self.channels if item.current_sensor is not None},
+            verified_names={item.channel: item.verified_name for item in self.channels if item.verified_name is not None},
         )
 
 
@@ -316,7 +339,14 @@ def bind_native_meter(
             )
             entities = (*group.entities[:6], *offset_controls, *group.entities[6:])
             if tuple(entity.descriptor.name for entity in entities) != expected_names or any(
-                entity.source is not ResolutionSource.OBJECT_ID
+                (
+                    entity.source is not ResolutionSource.OBJECT_ID
+                    and not (
+                        entity.descriptor.kind == "sensor"
+                        and entity.descriptor.object_id == _esphome_object_id(entity.descriptor.name)
+                    )
+                )
+                or len(catalog.by_object_id(entity.descriptor.kind, entity.descriptor.object_id)) != 1
                 or len(
                     catalog.by_name_unit(
                         entity.descriptor.kind,
@@ -344,6 +374,8 @@ def bind_meter(
     substitutions: Mapping[str, str],
     *,
     stored_mapping: Mapping[str, str] | None = None,
+    enabled_channels: AbstractSet[int] | None = None,
+    verified_names: Mapping[int, str] | None = None,
 ) -> MeterBinding:
     """Bind every required role, refusing missing, reused, or ambiguous entities."""
     stored = stored_mapping or {}
@@ -504,7 +536,7 @@ def bind_meter(
                 )
             )
             current_references: list[BoundEntity] = []
-            current_sensors: list[BoundEntity] = []
+            current_sensors: list[BoundEntity | None] = []
             voltage_sensors: list[BoundEntity] = []
             group_channels: list[int] = []
             for phase_index, phase in enumerate("abc"):
@@ -556,7 +588,7 @@ def bind_meter(
                     )
                 )
                 current_sensors.append(
-                    resolve(
+                    None if enabled_channels is not None and channel not in enabled_channels else resolve(
                         _RoleSpec(
                             f"ct{channel}.current_sensor",
                             "sensor",
@@ -604,7 +636,7 @@ def bind_meter(
             )
             groups.append(group)
             channels.extend(
-                ChannelBinding(channel, reference, sensor)
+                ChannelBinding(channel, reference, sensor, verified_names.get(channel) if verified_names else None)
                 for channel, reference, sensor in zip(
                     group_channels, current_references, current_sensors, strict=True
                 )
@@ -702,6 +734,18 @@ def _valid_unit(
     candidates: tuple[EntityDescriptor, ...], unit: str
 ) -> tuple[EntityDescriptor, ...]:
     return tuple(candidate for candidate in candidates if candidate.unit == unit)
+
+
+def has_conflicting_channel_identity(entity: BoundEntity) -> bool:
+    """Detect a native CT number that disagrees with the bound channel."""
+    role = re.match(r"ct([0-9]+)\.", entity.role)
+    if role is None:
+        return False
+    return any(
+        (native := re.match(r"ct[-_ ]?([0-9]+)", value.casefold()))
+        and int(role[1]) != int(native[1])
+        for value in (entity.descriptor.object_id, entity.descriptor.name)
+    )
 
 
 def _matches_pattern(

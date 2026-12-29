@@ -100,7 +100,9 @@ async def async_check_offset_readiness(
     selected_items: list[tuple[BoundEntity, SensorQuantity]] = []
     for group in groups:
         selected_items.extend((entity, "voltage") for entity in group.voltage_sensors)
-        selected_items.extend((entity, "current") for entity in group.current_sensors)
+        selected_items.extend(
+            (entity, "current") for entity in group.current_sensors if entity is not None
+        )
     selected = tuple(selected_items)
     generation = int(session.connection_generation)
     if not bool(session.connected) or binding.connection_generation != generation:

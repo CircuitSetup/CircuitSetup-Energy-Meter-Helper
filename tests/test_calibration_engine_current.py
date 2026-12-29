@@ -142,6 +142,48 @@ def test_current_channel_mapping_multiplier_and_invariants(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("prefix", ("CT", "Circuit "))
+def test_swapped_builder_names_cannot_write_to_another_phase(prefix: str) -> None:
+    async def run() -> None:
+        entities = synthetic_entities(0, prefix=prefix, native=True)
+        names = native_substitutions(0, prefix, native=True)
+        names["ct1_name"], names["ct2_name"] = names["ct2_name"], names["ct1_name"]
+        meter = bind_meter(EntityCatalog(entities, 1), native_topology(0), names)
+        session = FakeCalibrationSession(gain_evidence("meter_main1"))
+        _, persist = marker_writer(session.events)
+        engine = CalibrationEngine(SessionManager(), persist)
+        with pytest.raises(CalibrationInvariantError, match="CT identity"):
+            await engine.async_calibrate_current("aabbccddeeff", session, meter, 1, 5.0, 1.0, 1.0)
+        assert session.events == []
+
+    asyncio.run(run())
+
+
+def test_current_calibrates_next_phase_when_unused_sensor_is_hidden() -> None:
+    async def run() -> None:
+        entities = [item for item in native_entities() if item.name != "CT2 Amps"]
+        meter = bind_meter(
+            EntityCatalog(entities, 1), native_topology(0), native_substitutions(0),
+            enabled_channels={1, 3, 4, 5, 6},
+        )
+        session = FakeCalibrationSession(
+            gain_evidence("meter_main1", current_changes=(False, False, True),
+                          reference_currents=(0.0, 0.0, 5.0))
+        )
+        _, persist = marker_writer(session.events)
+        engine = CalibrationEngine(SessionManager(), persist)
+        with pytest.raises(ValueError, match="disabled"):
+            await engine.async_calibrate_current("aabbccddeeff", session, meter, 2, 5.0, 1.0, 1.0)
+        assert session.events == []
+        result = await engine.async_calibrate_current("aabbccddeeff", session, meter, 3, 5.0, 1.0, 1.0)
+        assert result.phase == "C"
+        assert result.changed_channels == (3,)
+        reference = meter.role("ct3.reference_current").descriptor
+        assert ("number", reference.key, 5.0, reference.device_id) in session.events
+
+    asyncio.run(run())
+
+
 def test_current_calibrates_multiple_references_on_one_chip_in_one_gain_run() -> None:
     async def run() -> None:
         meter = binding(0)
@@ -165,7 +207,7 @@ def test_current_calibrates_multiple_references_on_one_chip_in_one_gain_run() ->
 
         assert result.changed_channels == (1, 2)
         assert [marker.state for marker in markers if marker is not None] == [
-            "active",
+            "gain_active",
             "flash_saved",
         ]
         assert [event[0] for event in session.events].count("button") == 1
@@ -772,7 +814,7 @@ def test_iteration_cannot_be_reset_replayed_or_jump_directly() -> None:
                     "aabbccddeeff", reset_session, meter, 1, 10.0, 1.0, 1.0
                 )
         assert [marker.state for marker in reset_markers if marker is not None] == [
-            "active",
+            "gain_active",
             "flash_saved",
         ]
         assert [event[0] for event in reset_session.events].count("button") == 1
@@ -857,7 +899,7 @@ def test_iteration_cannot_be_reset_replayed_or_jump_directly() -> None:
                 "aabbccddeeff", replay_session, meter, 1, 10.0, 1.0, 1.0
             )
         assert [marker.state for marker in replay_markers if marker is not None] == [
-            "active",
+            "gain_active",
             "flash_saved",
         ] * 3
         assert [event[0] for event in replay_session.events].count("button") == 3

@@ -3,8 +3,10 @@
 import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+from homeassistant.core import CoreState
 
 from custom_components.circuitsetup_energy_meter_helper.config_transaction import (
     ConfigTransactionState,
@@ -245,8 +247,9 @@ def test_pre_upload_rollback_clears_recovery_checkpoint(clear_fails_once):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("restart", (True, False), ids=("restart", "expiry"))
 @pytest.mark.parametrize("boundary", ("metadata", "checkpoint_cleanup"))
-def test_full_configuration_metadata_completion_survives_restart(boundary):
+def test_full_configuration_metadata_completion_survives_restart(boundary, restart):
     class Storage(_CopyingStorage):
         fail = False
         ack_saved = False
@@ -288,8 +291,13 @@ def test_full_configuration_metadata_completion_survives_restart(boundary):
         checkpoint = await store.async_get_install_recovery("aabbccddeeff")
         assert "top-secret" not in json.dumps(checkpoint)
         backend.fail = False
-        await manager.sessions.async_unload()
-        manager = _manager(builder, _store(backend), evidence=evidence)
+        if restart:
+            await manager.sessions.async_unload()
+            manager = _manager(builder, _store(backend), evidence=evidence)
+        else:
+            manager._transaction(preview.transaction_id).expires_at = 0
+            assert manager.active_status("aabbccddeeff") is None
+            assert not manager.sessions.is_config_locked("aabbccddeeff")
         recovered = await manager.async_recover_install("aabbccddeeff")
         assert recovered is not None and not recovered.rollback_available
         status = await manager.async_confirm_install(recovered.transaction_id, "admin")
@@ -498,22 +506,141 @@ def test_recovered_source_failure_cannot_enable_rollback():
     asyncio.run(run())
 
 
-def test_checkpoint_write_failure_prevents_upload():
+def test_nonempty_entity_evidence_round_trips_through_home_assistant(tmp_path):
+    async def run():
+        hass = SimpleNamespace(
+            data={}, state=CoreState.running, loop=asyncio.get_running_loop(),
+            config=SimpleNamespace(
+                config_dir=str(tmp_path), path=lambda *parts: str(tmp_path.joinpath(*parts)),
+            ),
+            async_add_executor_job=asyncio.to_thread,
+            bus=SimpleNamespace(async_listen_once=lambda *_args: lambda: None),
+        )
+        store = HelperStore(hass)
+        builder = Builder()
+        plan = _managed_entity_plan()
+        configuration = _meter_configuration(plan)
+        manager = _manager(builder, store, evidence=asyncio.CancelledError())
+        preview = await manager.async_preview(
+            "aabbccddeeff", _topology(), plan, _source(),
+            meter_configuration=configuration, reconcile_stale_metadata=True,
+        )
+        tid = preview.transaction_id
+        transaction = manager._transaction(tid)
+        assert transaction.expected_aggregate_sensor_entities
+        evidence = replace(
+            _evidence(), ct_names={item.channel: item.name for item in configuration.channels},
+            sensor_entities=transaction.expected_sensor_entities,
+        )
+        await manager.async_confirm_write(tid, "admin")
+        await manager.async_compile(tid)
+        with pytest.raises(asyncio.CancelledError):
+            await manager.async_confirm_install(tid, "admin")
+        await manager.sessions.async_unload()
+        manager = _manager(builder, HelperStore(hass), evidence=evidence)
+        recovered = await manager.async_recover_install("aabbccddeeff")
+        assert recovered is not None and "ota_uploaded" in recovered.progress
+        status = await manager.async_confirm_install(tid, "admin")
+        assert status.full_meter_configuration_verified
+        assert builder.calls.count("upload") == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("saved", (False, True))
+@pytest.mark.parametrize("cancelled", (False, True))
+def test_checkpoint_write_failure_prevents_upload(saved, cancelled):
     class Storage(_CopyingStorage):
         async def async_save(self, data):
             if data.get("install_recovery", {}).get("aabbccddeeff"):
+                if saved:
+                    await super().async_save(data)
+                if cancelled:
+                    raise asyncio.CancelledError
                 raise OSError("disk unavailable")
             await super().async_save(data)
 
     async def run():
         builder = Builder()
+        store = _store(Storage())
+        manager = _manager(builder, store)
+        preview = await _preview(manager)
+        await manager.async_confirm_write(preview.transaction_id, "admin")
+        await manager.async_compile(preview.transaction_id)
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await manager.async_confirm_install(preview.transaction_id, "admin")
+        else:
+            status = await manager.async_confirm_install(preview.transaction_id, "admin")
+            assert status.state is ConfigTransactionState.ROLLED_BACK
+            assert "persistence_failed" in status.evidence
+        assert builder.remote_content == "prior"
+        assert await store.async_get_install_recovery("aabbccddeeff") is None
+        assert not manager.sessions.is_config_locked("aabbccddeeff")
+        assert "upload" not in builder.calls
+
+    asyncio.run(run())
+
+
+def test_expiry_retries_pre_upload_checkpoint_cleanup_without_restoring_twice():
+    class Storage(_CopyingStorage):
+        fail_clear = False
+
+        async def async_save(self, data):
+            if self.fail_clear:
+                raise OSError("checkpoint clear failed")
+            await super().async_save(data)
+            if data.get("install_recovery"):
+                self.fail_clear = True
+                raise OSError("acknowledgement lost")
+
+    async def run():
+        backend = Storage()
+        builder = Builder()
+        store = _store(backend)
+        manager = _manager(builder, store)
+        preview = await _preview(manager)
+        await manager.async_confirm_write(preview.transaction_id, "admin")
+        await manager.async_compile(preview.transaction_id)
+        with pytest.raises(RollbackFailedError):
+            await manager.async_confirm_install(preview.transaction_id, "admin")
+        assert builder.remote_content == "prior"
+        assert await store.async_get_install_recovery("aabbccddeeff") is not None
+        transaction = manager._transaction(preview.transaction_id)
+        for fail_clear in (True, False):
+            backend.fail_clear = fail_clear
+            transaction.expires_at = 0
+            with pytest.raises(KeyError, match="expired"):
+                manager.status(preview.transaction_id)
+            await asyncio.gather(*transaction.active_tasks)
+            if backend.fail_clear:
+                assert manager.status(preview.transaction_id).rollback_available
+        assert await store.async_get_install_recovery("aabbccddeeff") is None
+        assert not manager.sessions.is_config_locked("aabbccddeeff")
+        assert builder.calls.count("restore") == 1 and "upload" not in builder.calls
+
+    asyncio.run(run())
+
+
+def test_checkpoint_failure_cannot_undo_an_external_edit():
+    builder = Builder()
+
+    class Storage(_CopyingStorage):
+        async def async_save(self, data):
+            if data.get("install_recovery"):
+                builder.remote_content = "external edit"
+                raise OSError("disk unavailable")
+            await super().async_save(data)
+
+    async def run():
         manager = _manager(builder, _store(Storage()))
         preview = await _preview(manager)
         await manager.async_confirm_write(preview.transaction_id, "admin")
         await manager.async_compile(preview.transaction_id)
         status = await manager.async_confirm_install(preview.transaction_id, "admin")
-        assert status.state is ConfigTransactionState.FAILED
-        assert status.evidence == ("persistence_failed",)
+        assert status.rollback_available
+        assert "persistence_failed" in status.evidence
+        assert builder.remote_content == "external edit"
         assert "upload" not in builder.calls
 
     asyncio.run(run())

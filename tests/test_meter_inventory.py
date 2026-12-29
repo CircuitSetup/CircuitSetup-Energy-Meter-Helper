@@ -86,9 +86,8 @@ def test_generated_totals_recover_with_disabled_unused_ct(advanced: bool, matchi
     assert "aggregate_semantics_unreadable" not in loaded.warnings
     assert loaded.configuration.aggregates == requested.aggregates
     assert loaded.configuration.default_totals == requested.default_totals
-    if matching:
-        assert loaded.configuration.channels[5].role is CircuitRole.UNUSED
-        assert not loaded.configuration.channels[5].enabled
+    assert loaded.configuration.channels[5].role is CircuitRole.UNUSED
+    assert not loaded.configuration.channels[5].enabled
     assert loaded.automatic_candidates == ()
     assert loaded.automatic_totals == ()
     assert loaded.capabilities.managed_advanced_totals is matching

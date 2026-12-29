@@ -2102,8 +2102,12 @@ def test_calibration_preview_handoffs_current_full_metadata_atomically() -> None
             ),
         )
         persistence = AtomicPersistence(record)
+        previous = stored_configuration()
+        channels = list(previous.channels)
+        channels[1] = replace(channels[1], model_id="custom", custom_gain_ct=20000,
+                              custom_label="Custom feed", reporting_multiplier=2)
         persistence.meter_configuration = replace(
-            stored_configuration(), config_sha256=source.sha256
+            previous, config_sha256=source.sha256, channels=tuple(channels)
         )
         manager = ConfigTransactionManager(
             Builder(remote_content=source.content),
@@ -2120,6 +2124,8 @@ def test_calibration_preview_handoffs_current_full_metadata_atomically() -> None
         transaction = manager._transaction(preview.transaction_id)
         configuration = transaction.meter_configuration
         assert configuration is not None and len(configuration.ct_selections) == 6
+        assert configuration.ct_selections[1].raw_gain_ct == 28001
+        assert configuration.channels[1].custom_gain_ct == 56002
         expected = expected_meter_entity_evidence(
             MeterConfigurationRequest(
                 configuration.meter,
@@ -2573,6 +2579,34 @@ def test_claim_internal_cancellation_reconciles_unknown_durable_completion() -> 
             record.mac, topology(0), record.verification_id
         )
         assert retry.state is ConfigTransactionState.PREVIEWED
+
+    asyncio.run(run())
+
+
+def test_unapplied_gain_write_releases_the_exact_reservation_for_retry() -> None:
+    class Unapplied(Builder):
+        async def async_update_config(self, *args, **kwargs):
+            raise ConnectionError("connection closed before applying the update")
+
+    async def run() -> None:
+        source = _snapshot()
+        record = _record(source, ((7301, 1),) * 3)
+        persistence = CalibrationPersistence((record,))
+        manager = ConfigTransactionManager(
+            Unapplied(remote_content=source.content), Verifier(RuntimeError()),
+            persistence, SessionManager(),
+        )
+        preview = await manager.async_preview_calibrated_gains(
+            record.mac, topology(0), record.verification_id
+        )
+        result = await manager.async_confirm_write(preview.transaction_id, "admin")
+        assert "write_not_applied" in result.evidence
+        assert not persistence.claimed
+        retry = await manager.async_preview_calibrated_gains(
+            record.mac, topology(0), record.verification_id
+        )
+        assert retry.transaction_id != preview.transaction_id
+        await manager.async_abandon(retry.transaction_id)
 
     asyncio.run(run())
 

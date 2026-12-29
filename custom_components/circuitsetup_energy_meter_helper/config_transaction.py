@@ -31,7 +31,7 @@ from .config_mutator import (
     build_calibrated_gain_mutation,
     package_options_from_document,
 )
-from .ct_catalog import CTPresetCatalog
+from .ct_catalog import CTPresetCatalog, physical_custom_gain
 from .ct_inventory import CTInventory
 from .device_builder import (
     ConfigChangedError,
@@ -655,8 +655,6 @@ class ConfigTransactionManager:
             return self._retain_install_retry(
                 transaction, TransactionEvidenceCode.PERSISTENCE_FAILED
             )
-        finally:
-            transaction.persistence_commit_started = False
         status = self._finish(transaction, ConfigTransactionState.FAILED, code)
         if cancelled:
             raise asyncio.CancelledError
@@ -1058,6 +1056,13 @@ class ConfigTransactionManager:
                                 raise ConfigMutationError(
                                     "native total visibility must be confirmed before calibration replay"
                                 )
+                        # Calibrated register gains can supersede the physical custom input.
+                        channels = tuple(
+                            replace(channel, custom_gain_ct=physical_custom_gain(
+                                selection.raw_gain_ct, channel.reporting_multiplier, channel.custom_gain_ct,
+                            )) if channel.model_id == "custom" else channel
+                            for channel, selection in zip(channels, selections, strict=True)
+                        )
                         meter_configuration = replace(
                             stored_configuration,
                             config_sha256=proposed_sha256,
@@ -1381,6 +1386,12 @@ class ConfigTransactionManager:
         if transaction.closed:
             return _status(transaction)
         if current.sha256 == transaction.source_sha256:
+            transaction.write_started = False
+            try:
+                await transaction.async_release_reservation()
+            except BaseException:
+                self._retain_write_recovery(transaction)
+                raise
             return self._finish(
                 transaction,
                 ConfigTransactionState.FAILED,
@@ -1524,20 +1535,10 @@ class ConfigTransactionManager:
                 if cancelled:
                     raise asyncio.CancelledError
             except asyncio.CancelledError:
-                self._finish(
-                    transaction,
-                    ConfigTransactionState.FAILED,
-                    TransactionEvidenceCode.CANCELLED,
-                )
+                await self._rollback_after_cancellation(transaction)
                 raise
             except Exception:  # noqa: BLE001 - failed revocation must prevent OTA
-                return self._finish(
-                    transaction,
-                    ConfigTransactionState.FAILED,
-                    TransactionEvidenceCode.PERSISTENCE_FAILED,
-                )
-            finally:
-                transaction.persistence_commit_started = False
+                return await self._rollback_locked(transaction, TransactionEvidenceCode.PERSISTENCE_FAILED)
             transaction.upload_progress.clear()
             transaction.evidence[:] = [
                 code
@@ -1549,6 +1550,8 @@ class ConfigTransactionManager:
             transaction.state = ConfigTransactionState.INSTALLING
             self.publish_status(_status(transaction))
             if transaction.offset_preparation is None:
+                # A failed acknowledgement can still leave this checkpoint on disk.
+                transaction.checkpoint_saved = True
                 try:
                     _, cancelled = await self._drain_persistence_commit(
                         transaction,
@@ -1557,18 +1560,13 @@ class ConfigTransactionManager:
                             _install_checkpoint(transaction),
                         ),
                     )
-                    transaction.checkpoint_saved = True
                     if cancelled:
                         raise asyncio.CancelledError
                 except asyncio.CancelledError:
-                    await self._drain_persistence_commit(transaction, self._clear_install_checkpoint(transaction))
-                    self._finish(transaction, ConfigTransactionState.FAILED, TransactionEvidenceCode.CANCELLED)
+                    await self._rollback_after_cancellation(transaction)
                     raise
                 except Exception:  # noqa: BLE001 - durable recovery must precede OTA
-                    return self._finish(transaction, ConfigTransactionState.FAILED,
-                                        TransactionEvidenceCode.PERSISTENCE_FAILED)
-                finally:
-                    transaction.persistence_commit_started = False
+                    return await self._rollback_locked(transaction, TransactionEvidenceCode.PERSISTENCE_FAILED)
             await self._check_configuration_source(transaction, proposed=True)
             if self.sessions.unloading:
                 # A protected checkpoint save may have drained during teardown.
@@ -1618,8 +1616,6 @@ class ConfigTransactionManager:
                 raise
             except Exception:  # noqa: BLE001 - recovery must retain acknowledged upload
                 return self._retain_install_retry(transaction, TransactionEvidenceCode.PERSISTENCE_FAILED)
-            finally:
-                transaction.persistence_commit_started = False
             if cancelled:
                 self._retain_install_retry(transaction, TransactionEvidenceCode.RECONNECT_UNAVAILABLE)
                 raise asyncio.CancelledError
@@ -1923,15 +1919,15 @@ class ConfigTransactionManager:
         self, transaction: _ConfigTransaction, commit: Coroutine[Any, Any, T]
     ) -> tuple[T, bool]:
         """Drain a started durable commit before reconciling caller cancellation."""
-        transaction.persistence_commit_started = True
         task: asyncio.Task[T] = asyncio.create_task(commit)
         cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
+        transaction.persistence_commit_started = True
         try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
             return task.result(), cancelled
         except BaseException as error:
             if cancelled:
@@ -1941,6 +1937,8 @@ class ConfigTransactionManager:
                 )
                 raise cancellation from error
             raise
+        finally:
+            transaction.persistence_commit_started = False
 
     def _publish_upload_progress(
         self, transaction: _ConfigTransaction, progress: JobProgress
@@ -2038,7 +2036,7 @@ class ConfigTransactionManager:
             or sha256(plan.proposed_content.encode()).hexdigest()
         )
         final_state = ConfigTransactionState.ROLLED_BACK
-        if TransactionProgress.CONFIG_RESTORED not in transaction.progress:
+        if transaction.write_started and TransactionProgress.CONFIG_RESTORED not in transaction.progress:
             try:
                 # DeviceBuilder.async_restore_content owns restore plus exactly one validation.
                 async with asyncio.timeout(self._reconciliation_timeout):
@@ -2098,9 +2096,7 @@ class ConfigTransactionManager:
         self, transaction: _ConfigTransaction
     ) -> None:
         try:
-            await self._rollback_locked(
-                transaction, TransactionEvidenceCode.VALIDATION_UNAVAILABLE
-            )
+            await self._rollback_locked(transaction, TransactionEvidenceCode.CANCELLED)
         except RollbackFailedError:
             pass
 
@@ -2127,7 +2123,7 @@ class ConfigTransactionManager:
             return
         recover_write = (
             not transaction.recovered
-            and transaction.write_started
+            and (transaction.write_started or transaction.rollback_available)
             and TransactionProgress.OTA_ATTEMPTED not in transaction.progress
         )
         transaction.state = ConfigTransactionState.FAILED
@@ -2278,8 +2274,8 @@ def _install_checkpoint(transaction: _ConfigTransaction) -> dict[str, Any]:
         ) if transaction.meter_configuration is not None else None,
         "selections": [asdict(replace(item, config_sha256=sha256(plan.proposed_content.encode()).hexdigest()))
                        for item in transaction.selections],
-        "expected_entities": sorted(transaction.expected_sensor_entities),
-        "expected_aggregates": sorted(transaction.expected_aggregate_sensor_entities),
+        "expected_entities": [list(pair) for pair in sorted(transaction.expected_sensor_entities)],
+        "expected_aggregates": [list(pair) for pair in sorted(transaction.expected_aggregate_sensor_entities)],
         "record_fingerprint": transaction.meter_record_fingerprint,
         "verification_id": transaction.verification_id,
         "purpose": transaction.purpose,
@@ -2659,7 +2655,6 @@ _DIFF_SENSITIVE_RE = re.compile(
 _DIFF_URI_USERINFO_RE = re.compile(
     r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE
 )
-_DIFF_BLOCK_SCALAR_RE = re.compile(r"(?:^|[ \t])[|>][1-9+-]*(?:[ \t]+#.*)?$")
 _DIFF_MAPPING_KEY_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?:-[ \t]+)?(?P<key>[A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\")[ \t]*:"
 )
@@ -2816,50 +2811,6 @@ def _mark_yaml_mark_lines(start_mark: Any, end_mark: Any, lines: set[int]) -> No
 
 def _yaml_mark_overlaps_lines(start_mark: Any, end_mark: Any, lines: set[int]) -> bool:
     return any(line in lines for line in range(start_mark.line, end_mark.line + 1))
-
-
-def _safe_diff(diff: str) -> str:
-    """Redact a diff fallback, including multiline secret continuations."""
-    visible: list[str] = []
-    block_indents: dict[str, int] = {}
-    raw_lines = diff.splitlines()
-    for raw_line in raw_lines:
-        if raw_line.startswith("@@"):
-            block_indents.clear()
-        prefix = raw_line[:1] if raw_line[:1] in {" ", "+", "-"} else ""
-        body = raw_line[1:] if prefix else raw_line
-        indent = _diff_indent(body)
-        sensitive = _sensitive_yaml_line(body, broad_key=True)
-        block = block_indents.get(prefix)
-        if block is not None:
-            if not body.strip() or indent > block:
-                sensitive = True
-            else:
-                block_indents.pop(prefix, None)
-        visible.append(_clean_diff_line(body, prefix, sensitive))
-        if sensitive and _DIFF_BLOCK_SCALAR_RE.search(body):
-            block_indents[prefix] = indent
-    return _bounded_diff(visible)
-
-
-def _sensitive_yaml_line(
-    line: str, *, parent_sensitive: bool = False, broad_key: bool = False
-) -> bool:
-    if _DIFF_SENSITIVE_RE.search(line) is not None:
-        return True
-    key = _DIFF_MAPPING_KEY_RE.match(line)
-    normalized_key = "" if key is None else _normalize_diff_key(key["key"])
-    return bool(
-        key is not None
-        and normalized_key == "key"
-        and (parent_sensitive or broad_key)
-    )
-
-
-def _normalize_diff_key(key: str) -> str:
-    if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
-        return key[1:-1].casefold()
-    return key.casefold()
 
 
 def _diff_indent(line: str) -> int:

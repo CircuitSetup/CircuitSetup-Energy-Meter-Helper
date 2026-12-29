@@ -275,7 +275,7 @@ def test_voltage_calibration_persists_before_mutation_and_preserves_currents() -
         assert markers[0] is not None
         assert markers[0].changed_channels == (10, 11, 12)
         assert [marker.state for marker in markers if marker is not None] == [
-            "active",
+            "gain_active",
             "flash_saved",
         ]
         assert [event[0] for event in session.events].count("button") == 1
@@ -526,7 +526,7 @@ def test_each_new_calibration_lease_revalidates_retained_yaml_before_mutation() 
 
         assert calls == 2
         assert [marker.state for marker in markers if marker is not None] == [
-            "active",
+            "gain_active",
             "flash_saved",
         ]
         assert all(event[0] == "window" for event in session.events[event_count:])

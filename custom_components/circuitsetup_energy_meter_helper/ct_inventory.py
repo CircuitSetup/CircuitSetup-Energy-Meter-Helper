@@ -34,6 +34,7 @@ class CTInventory:
 
     channels: tuple[CTChannelConfig, ...]
     catalog: CTPresetCatalog
+    disabled_channels: frozenset[int] = frozenset()
 
     @classmethod
     def from_document(
@@ -63,13 +64,11 @@ class CTInventory:
         )
 
         multipliers = dict(reporting_multipliers or {})
-        multipliers.update({
-            channel: state.multiplier
-            for channel, state in _read_phase_channel_states(
-                document.content, topology, document.substitutions,
-                package_options_from_document(document, topology)["power_quality"],
-            ).items()
-        })
+        phase_states = _read_phase_channel_states(
+            document.content, topology, document.substitutions,
+            package_options_from_document(document, topology)["power_quality"],
+        )
+        multipliers.update({channel: state.multiplier for channel, state in phase_states.items()})
         if any(
             channel not in range(1, topology.ct_count + 1) for channel in multipliers
         ):
@@ -127,7 +126,9 @@ class CTInventory:
                 )
             )
         _reject_object_id_collisions(channels)
-        return cls(tuple(channels), catalog)
+        return cls(tuple(channels), catalog, frozenset(
+            channel for channel, state in phase_states.items() if not state.enabled
+        ))
 
     def warnings_for(self, model_id: str, multiplier: float) -> tuple[str, ...]:
         """Return the explicit unscaled-register warning for a selected preset."""

@@ -1,5 +1,6 @@
 """Conservative native and registry label identity checks."""
 
+import asyncio
 from types import SimpleNamespace as N
 
 import pytest
@@ -9,6 +10,32 @@ from aioesphomeapi.model import build_device_unique_id
 from custom_components.circuitsetup_energy_meter_helper.ha_labels import label_preview
 
 MAC = "aabbccddeeff"
+
+
+def test_unreviewed_legacy_labels_protect_existing_names_and_report_failures(monkeypatch):
+    from tests.test_entity_binding import WorkflowHandleError, _label_workflow
+
+    workflow, registry, _ = _label_workflow(monkeypatch)
+    plan = next(iter(workflow._plans.values()))
+    args = ("meter", plan.plan_id, plan.snapshot.sha256,
+            ({"channel": 1, "name": "A"}, {"channel": 2, "name": "B"}))
+    protected = next(entry for entry in registry.entities.values() if entry.unique_id.endswith("/sensor/CT2 Amps"))
+    protected.name = "Keep me"
+    with pytest.raises(WorkflowHandleError, match="review"):
+        asyncio.run(workflow.async_set_ha_labels(*args))
+    assert protected.name == "Keep me"
+    assert sum(item.name is not None for item in registry.entities.values()) == 1
+    protected.name = None
+    update = registry.async_update_entity
+
+    def reject_second(entity_id, *, name):
+        if entity_id == protected.entity_id:
+            raise ValueError("unavailable")
+        update(entity_id, name=name)
+
+    monkeypatch.setattr(registry, "async_update_entity", reject_second)
+    result = asyncio.run(workflow.async_set_ha_labels(*args))
+    assert result["results"] == [{"channel": 1, "state": "updated"}, {"channel": 2, "state": "failed"}]
 
 
 class Registry:

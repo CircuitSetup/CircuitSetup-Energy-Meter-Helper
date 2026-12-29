@@ -95,8 +95,13 @@ def binding(addon_count: int) -> MeterBinding:
     def bound(role: str, kind: str, unit: str, device_id: int) -> BoundEntity:
         nonlocal key
         key += 1
+        object_id, name = f"entity_{key}", role
+        if role.startswith("ct"):
+            ct = role.split(".")[0]
+            object_id = ct + ("amps" if kind == "sensor" else "_ref_current")
+            name = ct.upper() + (" Amps" if kind == "sensor" else " Ref Current")
         descriptor = EntityDescriptor(
-            Info(), kind, f"entity_{key}", role, unit, device_id, key, False
+            Info(), kind, object_id, name, unit, device_id, key, False
         )
         return BoundEntity(role, descriptor, ResolutionSource.OBJECT_ID)
 
@@ -162,6 +167,20 @@ def session_for(meter: MeterBinding, failures: set[int] | None = None) -> FakeSe
         state = state_type(descriptor.key, descriptor.device_id)
         session.state_cache[(state_type, descriptor.device_id, descriptor.key)] = state
     return session
+
+
+def test_preflight_blocks_a_reference_bound_to_the_wrong_native_ct() -> None:
+    meter = binding(0)
+    swapped_reference = meter.role("ct1.reference_current")
+    object.__setattr__(swapped_reference.descriptor, "object_id", "ct2_ref_current")
+    object.__setattr__(swapped_reference.descriptor, "name", "CT2 Ref Current")
+    session = session_for(meter)
+
+    result = asyncio.run(async_preflight(session, meter, asyncio.Lock()))
+
+    assert not result.ok
+    assert [issue.role for issue in result.issues] == ["ct1.reference_current"]
+    assert session.number_calls == []
 
 
 def binding_with_offset_controls(addon_count: int = 0) -> MeterBinding:

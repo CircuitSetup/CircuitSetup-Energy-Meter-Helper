@@ -731,7 +731,8 @@ def test_new_upload_revokes_previous_flash_clear_authority_before_side_effects(f
             elif failure == "upload_response_lost":
                 assert result.state is ConfigTransactionState.INSTALL_CONFIRMATION_REQUIRED
             else:
-                assert result.state is ConfigTransactionState.FAILED
+                assert result.state is ConfigTransactionState.ROLLED_BACK
+                assert builder.remote_content == "prior"
         backend.fail = False
         assert manager.sessions.is_config_locked(record.mac) is (
             failure in {"upload_cancel", "upload_response_lost", "reconnect_cancel"}
@@ -882,7 +883,8 @@ def test_receipt_revocation_advances_only_its_own_stale_metadata_fingerprint(ext
             await store.async_save_verified_calibration(replace(record, verification_id="3" * 32))
         status = await manager.async_confirm_install(preview.transaction_id, "admin")
         if external_change:
-            assert status.state is ConfigTransactionState.FAILED
+            assert status.state is ConfigTransactionState.ROLLED_BACK
+            assert builder.remote_content == "prior"
             assert "upload" not in builder.calls
             assert await store.async_get_verified_calibration(record.mac) == replace(record, verification_id="3" * 32)
         else:
@@ -1021,6 +1023,20 @@ secrets:
         ):
             assert secret not in diff
         assert diff.count("[redacted]") >= 6
+
+    asyncio.run(run())
+
+
+def test_unparseable_preview_never_falls_back_to_plain_diff_lines() -> None:
+    async def run() -> None:
+        prior = "credentials: [\n  old-private-value\n"
+        proposed = "credentials: [\n  new-private-value\n"
+        manager = _manager(Builder(), Persistence())
+        status = await manager.async_preview(
+            "aabbccddeeff", _topology(), replace(_plan(prior), proposed_content=proposed), _source(prior)
+        )
+        assert "private-value" not in status.redacted_diff
+        assert status.redacted_diff.count("[redacted]") >= 2
 
     asyncio.run(run())
 

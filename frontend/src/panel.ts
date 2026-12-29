@@ -2,7 +2,7 @@ import { LitElement, html, nothing, type PropertyValues, type TemplateResult } f
 
 import { HelperApi, type HomeAssistant, type MeterOverview } from "./api";
 import { labelReviewStep, type LabelReview } from "./components/label-review";
-import { draftKey, readDraft, writeDraft, type PreviousDraft, type LabelChange } from "./draft-session";
+import { draftKey, quarantineDraft, readDraft, writeDraft, type PreviousDraft, type LabelChange } from "./draft-session";
 import { meterHome, meterStyles, type HomeAction } from "./components/meter-home";
 import { buildInstallStep, canLeaveTransaction } from "./components/build-install-step";
 import "./components/live-readings";
@@ -106,6 +106,7 @@ const OFFICIAL_PROJECT_REMAINDERS = new Set([
 ]);
 const REBIND_TIMEOUT_MS = 10_000;
 const REBIND_RETRY_MS = 250;
+const TOTAL_GRAPH_EDIT_DELAY_MS = 200;
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 const offsetBoardLabel = (board: number) => board === 0 ? "Main Board" : `Add-on ${board}`;
 const meterSettings = ({ authoritative: _authoritative, warnings: _warnings, ...meter }: MeterSettingsDraft): MeterSettings => meter;
@@ -186,7 +187,7 @@ export class CircuitSetupPanel extends LitElement {
   private connection: Exclude<ConnectionType, "unknown"> = "wifi";
   private meterSettingsDraft: MeterSettingsDraft | null = null;
   private calibrationMeterSettings: MeterSettingsDraft | null = null;
-  private calibrationInventory: CtInventory | null = null;
+  private calibrationInventory: MeterConfiguration | null = null;
   private meterConfiguration: MeterConfiguration | null = null;
   private verifiedMeterConfiguration: MeterConfiguration | null = null;
   private sourceMeterConfiguration: { deviceId: string; meter: MeterConfiguration } | null = null;
@@ -198,6 +199,7 @@ export class CircuitSetupPanel extends LitElement {
   private legacyCircuitSemanticsConfirmed = false;
   private totalGraphPreview: TotalGraphPreview | null = null;
   private totalGraphState: "ready" | "pending" | "invalid" = "ready";
+  private totalGraphTimer: number | undefined;
   private issuedAutomaticSettings: AutomaticTotalSettings[] = [];
   private acceptedAutomaticInputs: string | null = null;
   private board = 0;
@@ -274,6 +276,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   public override disconnectedCallback(): void {
+    window.clearTimeout(this.totalGraphTimer);
     this.readings.stop();
     ++this.connectionGeneration;
     ++this.operationGeneration;
@@ -552,6 +555,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private selectDevice(deviceId: string | null): void {
+    window.clearTimeout(this.totalGraphTimer);
     this.readings.stop();
     ++this.operationGeneration;
     this.inspectionToken = null;
@@ -1408,6 +1412,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private setMeterConfiguration(configuration: MeterConfiguration): void {
+    window.clearTimeout(this.totalGraphTimer);
     this.sourceMeterConfiguration = this.selectedDeviceId && configuration.capabilities.configuration_authoritative
       ? { deviceId: this.selectedDeviceId, meter: structuredClone(configuration) } : null;
     this.configurationMode = configurationModeFor({
@@ -1703,6 +1708,7 @@ export class CircuitSetupPanel extends LitElement {
   }
 
   private updateDraft(channel: number, patch: Partial<CtDraft>): void {
+    if (this.step === "ct" && this.navigationBusy()) return;
     if (this.labelOnly) {
       if (patch.name === undefined) return;
       const original = this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory?.channels[channel - 1]?.name;
@@ -1728,12 +1734,12 @@ export class CircuitSetupPanel extends LitElement {
           custom_gain_ct: draft.modelId === "custom" ? draft.customGainCt ?? null : null,
           custom_label: draft.modelId === "custom" ? draft.name.trim() || null : null,
           burden_output_acknowledged: draft.burdenAcknowledged,
-        } : item) });
+         } : item) }, true, patch.name !== undefined);
     }
     this.requestUpdate();
   }
 
-  private updateCircuitConfiguration(configuration: MeterConfigurationRequest, changed = true): void {
+  private updateCircuitConfiguration(configuration: MeterConfigurationRequest, changed = true, debounce = false): void {
     if (!this.meterConfiguration) return;
     const unchanged = JSON.stringify(configuration) === JSON.stringify(this.meterConfiguration.configuration);
     this.canonicalConfigurationChanged ||= changed;
@@ -1743,7 +1749,10 @@ export class CircuitSetupPanel extends LitElement {
     this.graphError = "";
     this.totalGraphPreview = null;
     this.totalGraphState = "pending";
-    void this.refreshTotalGraph(configuration);
+    window.clearTimeout(this.totalGraphTimer);
+    if (debounce) {
+      this.totalGraphTimer = window.setTimeout(() => void this.refreshTotalGraph(configuration), TOTAL_GRAPH_EDIT_DELAY_MS);
+    } else void this.refreshTotalGraph(configuration);
     this.requestUpdate();
   }
 
@@ -1818,9 +1827,34 @@ export class CircuitSetupPanel extends LitElement {
     this.announcement = "Unsupported local configuration choices discarded. Calibration gains, CT changes and package choices were kept; stored legacy proposals remain pending.";
   }
 
-  private async refreshTotalGraph(configuration: MeterConfigurationRequest): Promise<void> {
+  private async reloadConfigurationPlan(
+    api: HelperApi, deviceId: string, meter: MeterConfiguration, current: () => boolean,
+  ): Promise<boolean> {
+    const fresh = await api.getMeterConfiguration(deviceId);
+    if (!current()) return false;
+    if (!fresh.capabilities.configuration_authoritative) throw new Error("Fresh configuration is not authoritative");
+    if (fresh.source_sha256 === meter.source_sha256) {
+      this.meterConfiguration = { ...meter, plan_id: fresh.plan_id };
+      if (this.sourceMeterConfiguration?.deviceId === deviceId) this.sourceMeterConfiguration = { deviceId, meter: fresh };
+      // Retired candidate IDs were issued by the old plan only.
+      this.issuedAutomaticSettings = [...fresh.configuration.automatic_totals];
+      return true;
+    }
+    const labels = this.labelChanges();
+    this.previousDraft = quarantineDraft({ source: meter.source_sha256, meter: meter.configuration, labels });
+    this.labelEdits.clear();
+    this.packageOptionsTouched = false;
+    this.setMeterConfiguration(fresh);
+    if (this.step === "ct") this.showInventory(fresh);
+    this.announcement = "The saved configuration changed. Review your previous draft before continuing.";
+    this.requestUpdate();
+    return false;
+  }
+
+  private async refreshTotalGraph(configuration: MeterConfigurationRequest, retry = true): Promise<void> {
     if (!this.api || !this.selectedDeviceId || !this.meterConfiguration?.capabilities.configuration_authoritative
       || this.configurationMode === "runtime_only") { this.totalGraphState = "invalid"; return; }
+    if (this.meterConfiguration.configuration !== configuration) return;
     if (configuration.automatic_totals.some((item) => item.name !== undefined && !item.name.trim())) {
       this.graphError = "Enter a name for the suggested total.";
       this.totalGraphPreview = null;
@@ -1857,6 +1891,17 @@ export class CircuitSetupPanel extends LitElement {
       this.acceptedAutomaticInputs = this.automaticCandidateInputs();
     } catch (error) {
       if (!current()) return;
+      if (retry && (error as WsError).code === "stale_handle") {
+        try {
+          if (await this.reloadConfigurationPlan(api, deviceId, meter, current)) {
+            return this.refreshTotalGraph(configuration, false);
+          }
+          return;
+        } catch (reloadError) {
+          if (!current()) return;
+          error = reloadError;
+        }
+      }
       this.totalGraphPreview = null;
       this.totalGraphState = "invalid";
       this.graphError = this.safeErrorMessage(error, "Could not check totals. Check circuit names, models and total sources, then retry.");
@@ -2069,7 +2114,7 @@ export class CircuitSetupPanel extends LitElement {
 
   private async continueFromCt(): Promise<void> {
     this.skipCircuitChanges = false;
-    if (!this.api || !this.inventory || !this.selectedDeviceId || this.pendingAction) return;
+    if (!this.api || !this.inventory || !this.selectedDeviceId || this.pendingAction || this.previousDraft) return;
     if (!this.labelOnly && this.meterConfiguration && this.totalGraphState !== "ready") return;
     if (!this.labelOnly && this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === "manage_with_helper" && !this.legacyCircuitSemanticsConfirmed) {
       return this.fail(new Error(), "Confirm that you reviewed used and unused channels and circuit roles before continuing.");
@@ -2111,8 +2156,20 @@ export class CircuitSetupPanel extends LitElement {
     this.pendingAction = "session";
     this.transactionPurpose = "install_configuration";
     const api = this.api; const deviceId = this.selectedDeviceId; const meter = this.meterConfiguration; const generation = ++this.operationGeneration;
+    this.requestUpdate();
     await this.run(async () => {
-      const transaction = await api.previewMeterConfiguration(deviceId, meter.plan_id, meter.source_sha256, configuration);
+      let transaction: TransactionStatus;
+      try {
+        transaction = await api.previewMeterConfiguration(deviceId, meter.plan_id, meter.source_sha256, configuration);
+      } catch (error) {
+        if ((error as WsError).code !== "stale_handle") throw error;
+        if (await this.reloadConfigurationPlan(api, deviceId, meter, () => this.ownsOperation(generation, api, deviceId))) {
+          this.totalGraphState = "pending";
+          await this.refreshTotalGraph(configuration, false);
+          this.announcement = "Live configuration reloaded. Review the preserved draft again.";
+        }
+        return;
+      }
       if (!this.ownsOperation(generation, api, deviceId)) return;
       this.transaction = transaction;
       this.navigate("install-configuration"); await this.subscribeTransaction(this.connectionGeneration);
@@ -2970,12 +3027,21 @@ export class CircuitSetupPanel extends LitElement {
     return [this.groupKey(this.board * 2), this.groupKey(this.board * 2 + 1)];
   }
 
+  private disabledCalibrationChannels(): ReadonlySet<number> {
+    const source = this.sourceMeterConfiguration;
+    const meter = this.calibrationInventory ?? (source && source.deviceId === this.selectedDeviceId ? source.meter : null);
+    if (!meter?.capabilities.configuration_authoritative) return new Set();
+    return new Set(meter.configuration.channels.filter(channel => !channel.enabled).map(channel => channel.channel));
+  }
+
   private currentReferenceEntries(): Array<{ channel: number; reference: number; reporting_multiplier: number }> {
     const first = Math.floor((this.channel - 1) / 3) * 3 + 1;
     const recovery = this.session?.gain_recovery;
     const channels = recovery?.target === "current" ? recovery.results[0]!.changed_channels
       : Array.from({ length: 3 }, (_, index) => first + index);
+    const disabled = this.disabledCalibrationChannels();
     return channels.flatMap((channel) => {
+      if (disabled.has(channel)) return [];
       const reference = this.currentReferences.get(channel);
       const multiplier = this.calibrationInventory
         ? this.calibrationInventory.channels[channel - 1]?.reporting_multiplier
@@ -3238,6 +3304,8 @@ export class CircuitSetupPanel extends LitElement {
       : "Meter-chip communication could not be verified. Check the meter connection and retry.";
     if (code === "meter_unavailable") return "The meter is offline or its ESPHome API is unreachable. Restore its connection in Home Assistant and retry.";
     if (code === "calibration_unstable") return "Readings changed. Keep the load steady and check stability again.";
+    if (code === "interrupted_gain_recovery") return "Repeat gain calibration on the affected meter groups before finishing.";
+    if (code === "partial_label_update") return "Some Home Assistant names could not be saved. Review the remaining names before retrying.";
     if (code === "offset_diagnostics_incomplete") return `Fresh offset diagnostics for the selected ${board} were incomplete. Retry to request fresh diagnostics. Existing recovery data is unchanged.`;
     if (code === "offset_chip_identity_unavailable") return `The meter-chip mapping for the selected ${board} could not be verified from the authoritative configuration. Review the source/package definitions and retry. Existing recovery data is unchanged.`;
     if (code === "offset_tables_unavailable") return `The meter did not report all offset values needed to back up this calibration stage for the selected ${board}. This can happen before the first offset calibration, even when the firmware supports offset calibration. Retry to request fresh diagnostics, or choose Skip offset calibration to continue with voltage/current calibration. Existing recovery data is unchanged.`;
@@ -3305,7 +3373,7 @@ export class CircuitSetupPanel extends LitElement {
       (value) => { this.meterProfileConfirmed = value; this.requestUpdate(); },
       this.configurationMode ?? "helper_managed", this.packageCapabilities,
     );
-    if (this.step === "ct" && this.inventory) return ctInventoryStep({ inventory: this.inventory,
+    if (this.step === "ct" && this.inventory) return html`<div ?inert=${this.pendingAction === "session"}>${ctInventoryStep({ inventory: this.inventory,
       ...(this.meterConfiguration ? {editor: this.editorState(), totalsOnly: this.totalsOpen, totalsFromHome: this.homeTotals} : {}),
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
       board: this.board,
@@ -3320,7 +3388,7 @@ export class CircuitSetupPanel extends LitElement {
         && totalsEditable(this.meterConfiguration, "managed_advanced_totals"),
       managedTotalsReason: this.meterConfiguration?.capabilities.reason_codes.join(", ") ?? "",
       allowPreserveExistingGain: this.configurationMode === "legacy_editable",
-      continueAllowed: this.labelOnly || (!this.meterConfiguration || this.totalGraphState === "ready") && (this.configurationMode !== "legacy_editable" || this.existingConfigurationChoice !== "manage_with_helper" || this.labelOnly || this.legacyCircuitSemanticsConfirmed),
+      continueAllowed: !this.previousDraft && (this.labelOnly || (!this.meterConfiguration || this.totalGraphState === "ready") && (this.configurationMode !== "legacy_editable" || this.existingConfigurationChoice !== "manage_with_helper" || this.labelOnly || this.legacyCircuitSemanticsConfirmed)),
       totals: this.meterConfiguration?.totals ?? null,
       nativeTotalsReadable: this.meterConfiguration?.capabilities.native_totals_readable === true,
       nativeTotalsWritable: Boolean(this.meterConfiguration && totalsEditable(this.meterConfiguration, "native_totals_writable")),
@@ -3375,7 +3443,7 @@ export class CircuitSetupPanel extends LitElement {
         this.search = "";
         this.requestUpdate();
       },
-      ...(this.hasCanonicalChanges() ? { skip: () => { this.skipCircuitChanges = true; this.navigate("calibration-plan"); } } : {}) });
+      ...(this.hasCanonicalChanges() ? { skip: () => { this.skipCircuitChanges = true; this.navigate("calibration-plan"); } } : {}) })}</div>`;
     if (this.step === "save-calibration" && !this.transaction && this.offsetRecoveryPending()) return offsetPersistence({
       offsetFinalization: this.offsetFinalization, restartResult: this.restartResult,
       hasPendingGains: this.session?.has_pending_gain_calibration === true,
@@ -3442,7 +3510,7 @@ export class CircuitSetupPanel extends LitElement {
       (channel, value) => { const references = new Map(this.currentReferences); if (value === null || !Number.isFinite(value) || value <= 0) references.delete(channel); else references.set(channel, value); this.currentReferences = references; this.requestUpdate(); },
       (value) => { this.reportingMultiplier = value; this.requestUpdate(); },
        () => void this.checkStability("current"), () => void this.calibrate("current"), () => void this.reconnectSession(), () => void this.cancelSession(), this.navigationBusy(),
-       this.gainTargetAllowed("current", this.currentReferenceEntries().map(item => String(item.channel))), this.liveCalibration("current"))}
+       this.gainTargetAllowed("current", this.currentReferenceEntries().map(item => String(item.channel))), this.liveCalibration("current"), this.disabledCalibrationChannels())}
       ${this.calibrationContinuation("current")}
        <footer class="action-footer offset-footer"><button class="secondary" ?disabled=${this.navigationBusy() || this.session?.gain_recovery} @click=${() => this.back()}>Back</button>
         <button class="primary" ?disabled=${this.calibrationContinuationBlocked("current")} @click=${() => { this.currentSkipped = !this.hasCompletedCalibration("current"); void this.finishCurrent(); }}>${this.finishBusy ? "Finishing…" : this.calibrationContinueLabel("current")}</button></footer>`;

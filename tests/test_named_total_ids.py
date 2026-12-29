@@ -66,6 +66,17 @@ def test_colliding_names_are_rejected_before_saving():
     assert isinstance(raised.value, GeneratedTotalSensorIdConflictError)
 
 
+@pytest.mark.parametrize("name", ["CT 1", "Total"])
+def test_generated_total_id_conflicts_with_official_firmware_id(name):
+    snapshot, topology, current = _native_total_setup(1)
+    total = CircuitAggregate("report", name, CircuitRole.CUSTOM,
+        (ChannelTotalSource("channel", 1),), MeasurementMethod.DIRECT,
+        EnergyMode.NONE, TotalOutputSettings(True, False, False))
+    with pytest.raises(GeneratedTotalSensorIdConflictError):
+        build_meter_configuration_mutation(snapshot, topology, current,
+            replace(current.configuration, aggregates=(total,)))
+
+
 def test_generated_total_id_conflicts_with_source_sensor_without_rewriting_source():
     snapshot, topology, current = _native_total_setup(0)
     content = snapshot.content.replace(

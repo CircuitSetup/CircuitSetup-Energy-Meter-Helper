@@ -857,9 +857,10 @@ function automaticCandidate(value, label, count = 42) {
   return item;
 }
 function automaticPreview(item, label, count = 42) {
-  const candidates = array(item.automatic_candidates, label, 4).map((entry) => automaticCandidate(entry, label, count));
+  const limit = Math.floor(count / 2);
+  const candidates = array(item.automatic_candidates, label, limit).map((entry) => automaticCandidate(entry, label, count));
   if (new Set(candidates.map((entry) => entry.candidate_id)).size !== candidates.length) throw new Error(`${label} response is invalid`);
-  const resolved = array(item.automatic_totals, label, 4);
+  const resolved = array(item.automatic_totals, label, limit);
   if (resolved.length !== candidates.length) throw new Error(`${label} response is invalid`);
   resolved.forEach((entry, index) => {
     const total = record(entry, label);
@@ -903,7 +904,7 @@ function totalsInventory(value, label, count) {
 }
 function totalsSummary(value, label, nativeIds, aggregateIds) {
   const keys = /* @__PURE__ */ new Set();
-  for (const entry of array(value, label, 44)) {
+  for (const entry of array(value, label, nativeIds.size + aggregateIds.size)) {
     const row = record(entry, label);
     exactKeys(row, ["total_id", "kind", "ownership", "public_outputs", "internal_outputs", "unverified_outputs", ...row.kind === "native_total" ? ["native_sources"] : []], label);
     const key = `${enumeration(row.kind, /* @__PURE__ */ new Set(["native_total", "aggregate"]), label)}:${id(row.total_id, label)}`;
@@ -939,7 +940,7 @@ function totalGraphPreview(value, label, planId, sourceSha256, configuration) {
   exactKeys(item, ["plan_id", "source_sha256", "automatic_candidates", "automatic_totals", "stale_automatic_total_settings", "graph", "configuration_impact"], label);
   configurationImpact(item.configuration_impact, label, configuration.meter.update_interval_s);
   if (item.plan_id !== planId || item.source_sha256 !== sourceSha256) throw new Error(`${label} response is invalid`);
-  automaticPreview(item, label);
+  automaticPreview(item, label, configuration.channels.length);
   const graph = record(item.graph, label);
   exactKeys(graph, ["native_visibility", "ordered_nodes", "leaf_channels", "independent_overlap_warnings"], label);
   array(graph.native_visibility, label, 24).forEach((entry) => {
@@ -948,7 +949,8 @@ function totalGraphPreview(value, label, planId, sourceSha256, configuration) {
     id(override.sensor_id, label);
     boolean(override.internal, label);
   });
-  array(graph.ordered_nodes, label, 36).forEach((entry) => {
+  const nodes = array(graph.ordered_nodes, label, 32 + Math.floor(configuration.channels.length / 2));
+  nodes.forEach((entry) => {
     const node = record(entry, label);
     exactKeys(node, ["aggregate", "power_id", "current_id", "sources", "power_required", "current_required", "energy_required"], label);
     advancedTotal(node.aggregate, label);
@@ -965,7 +967,7 @@ function totalGraphPreview(value, label, planId, sourceSha256, configuration) {
     });
   });
   Object.values(record(graph.leaf_channels, label)).forEach((entry) => leafChannels(entry, label));
-  array(graph.independent_overlap_warnings, label, 630).forEach((entry) => {
+  array(graph.independent_overlap_warnings, label, nodes.length * (nodes.length - 1) / 2).forEach((entry) => {
     const warning = record(entry, label);
     exactKeys(warning, ["first_id", "second_id", "leaf_channels"], label);
     id(warning.first_id, label);
@@ -989,7 +991,7 @@ function meterConfiguration(value, label) {
   const voltageTopology = record(response.voltage_topology, label);
   exactKeys(voltageTopology, ["references", "source"], label);
   enumeration(voltageTopology.source, /* @__PURE__ */ new Set(["helper", "legacy"]), label);
-  const topologyReferences = array(voltageTopology.references, label, 8).map((entry) => {
+  const topologyReferences = array(voltageTopology.references, label, planTopology.group_count).map((entry) => {
     const reference = array(entry, label, 2);
     if (reference.length !== 2) throw new Error(`${label} response is invalid`);
     const referenceId = id(reference[0], label);
@@ -1039,14 +1041,14 @@ function configurationFields(response, planTopology, label, draft = false) {
   exactKeys(configuration, ["meter", "channels", "default_totals", "automatic_totals", "aggregates", "power_quality", "status_fields", "multi_reference_preparation_acknowledged", "totals_change_intent"], label);
   const meter = record(configuration.meter, label);
   exactKeys(meter, ["friendly_name", "electrical_system", "line_frequency_hz", "update_interval_s", "voltage_layout", "voltage_references"], label);
-  string(meter.friendly_name, label);
+  if (!draft || meter.friendly_name !== "") string(meter.friendly_name, label);
   enumeration(meter.electrical_system, ELECTRICAL_SYSTEMS, label);
   const lineFrequency = integer(meter.line_frequency_hz, label);
   if (lineFrequency !== 50 && lineFrequency !== 60) throw new Error(`${label} response is invalid`);
   const updateInterval = integer(meter.update_interval_s, label);
   if (!UPDATE_INTERVALS.has(updateInterval)) throw new Error(`${label} response is invalid`);
   enumeration(meter.voltage_layout, VOLTAGE_LAYOUTS, label);
-  const voltageReferences = array(meter.voltage_references, label, 8).map((entry) => {
+  const voltageReferences = array(meter.voltage_references, label, planTopology.group_count).map((entry) => {
     const reference = record(entry, label);
     exactKeys(reference, ["reference_id", "label", "phase_label", "nominal_voltage_v", "transformer_model_id", "gain_voltage", "group_keys"], label);
     const referenceId = id(reference.reference_id, label);
@@ -1100,7 +1102,7 @@ function configurationFields(response, planTopology, label, draft = false) {
     totalOutputs(board.outputs, label);
   });
   const automatic = automaticSettings(configuration.automatic_totals, label);
-  const candidates = array(totals.automatic_candidates, label, 4).map((entry) => record(entry, label));
+  const candidates = array(totals.automatic_candidates, label).map((entry) => record(entry, label));
   if (!draft && automatic.some((entry) => !candidates.some((candidate) => candidate.candidate_id === entry.candidate_id))) throw new Error(`${label} response is invalid`);
   const aggregates = array(configuration.aggregates, label, 32).map((entry) => advancedTotal(entry, label, planTopology.ct_count, draft));
   const aggregateIds = new Set(aggregates.map((entry) => entry.aggregate_id));
@@ -1334,7 +1336,6 @@ function offsetReadiness(value, label, expectedBoard, expectedStage) {
   ];
   if (sampleCount < 3 || sampleCount > 100 || thresholdValues.some((entry) => entry < 0) || thresholdValues[4] === 0) throw new Error(`${label} response is invalid`);
   const entities = array(item.entities, label, 12);
-  if (entities.length !== 12) throw new Error(`${label} response is invalid`);
   const expectedRoles = /* @__PURE__ */ new Map();
   for (const groupOffset of [0, 1]) {
     const group = expectedBoard === 0 ? `main_${groupOffset + 1}` : `addon${expectedBoard}_${groupOffset + 1}`;
@@ -1396,7 +1397,8 @@ function offsetReadiness(value, label, expectedBoard, expectedStage) {
   const connectionChangedReasons = [...topLevelReasons, "connection generation changed while collecting readiness"];
   const disconnected = disconnectedEntities === entities.length && exactStrings(reasons2, [disconnectedReason]);
   const reasonsMatch = disconnected || disconnectedEntities === 0 && (exactStrings(reasons2, topLevelReasons) || exactStrings(reasons2, connectionChangedReasons));
-  if (roles2.size !== expectedRoles.size || !reasonsMatch || ready !== (reasons2.length === 0)) throw new Error(`${label} response is invalid`);
+  const allVoltageRolesPresent = [...expectedRoles].every(([role, quantity]) => quantity !== "voltage" || roles2.has(role));
+  if (!allVoltageRolesPresent || !reasonsMatch || ready !== (reasons2.length === 0)) throw new Error(`${label} response is invalid`);
   return value;
 }
 function signedTable(value, label) {
@@ -1826,7 +1828,13 @@ class HelperApi {
     this.subscribeMeterReadings = (deviceId, callback) => this.subscribe("subscribe_meter_readings", { device_id: deviceId }, parseMeterReadings, callback);
     this.previewHaLabels = (request) => this.call("preview_ha_labels", (value) => labelPreview(value, request), { ...request });
     this.applyHaLabels = (request, preview) => this.call("set_ha_labels", (value) => labelResults(value, preview), { ...request, preview_id: preview.preview_id });
-    this.setHaLabels = (deviceId, planId, sourceSha256, changes) => this.call("set_ha_labels", (value) => value, {
+    this.setHaLabels = (deviceId, planId, sourceSha256, changes) => this.call("set_ha_labels", (value) => {
+      const result = value;
+      if (result.results.some((row) => row.state === "failed")) {
+        throw Object.assign(new Error("Some Home Assistant names could not be saved."), { code: "partial_label_update" });
+      }
+      return result;
+    }, {
       device_id: deviceId,
       plan_id: planId,
       source_sha256: sourceSha256,
@@ -1949,7 +1957,8 @@ class HelperApi {
   static assertPublicPayload(value, transactionStatus = false, depth = 0, field = "", allowChangeKey = false, activeWork2 = false, groupedLabels = false) {
     if (depth > 8) throw new Error("payload nesting is too deep");
     if (Array.isArray(value)) {
-      if (value.length > 100) throw new Error(`unsafe collection ${field || "value"} refused`);
+      const limit = depth === 2 && field === "independent_overlap_warnings" ? 53 * 52 / 2 : 100;
+      if (value.length > limit) throw new Error(`unsafe collection ${field || "value"} refused`);
       for (const item of value) this.assertPublicPayload(item, false, depth + 1, field);
       return;
     }
@@ -2085,7 +2094,7 @@ function writeDraft(key, draft) {
     return false;
   }
 }
-function quarantine({ meter, labels }) {
+function quarantineDraft({ meter, labels }) {
   if (!meter) return { labels, previous: null };
   if (typeof meter.meter?.friendly_name !== "string" || !Array.isArray(meter.channels) || meter.channels.length < 6 || meter.channels.length > 42 || meter.channels.length % 6 !== 0 || meter.channels.some((ct, index) => ct?.channel !== index + 1 || typeof ct.name !== "string" || typeof ct.role !== "string" || typeof ct.model_id !== "string")) return null;
   return { labels, previous: {
@@ -2102,7 +2111,7 @@ function readDraft(key, source) {
     const item = JSON.parse(raw);
     HelperApi.assertPublicPayload(item);
     if (!/^[a-f0-9]{64}$/.test(item.source) || !Array.isArray(item.labels) || item.labels.length > 42 || item.labels.some(({ channel, name }) => !Number.isInteger(channel) || channel < 1 || channel > 42 || typeof name !== "string") || new Set(item.labels.map((x2) => x2.channel)).size !== item.labels.length) return null;
-    if (item.source !== source.source_sha256) return quarantine(item);
+    if (item.source !== source.source_sha256) return quarantineDraft(item);
     if (item.labels.some((item2) => item2.channel > source.topology.ct_count)) return null;
     if (item.meter) {
       try {
@@ -5016,12 +5025,12 @@ function calibrationEvidence(result) {
     </details>
   </section>`;
 }
-function currentStep(topology2, inventory, session2, channel, references, reportingMultiplier, stability2, result, completedInstanceIds, select, setReference, setReportingMultiplier, check, calibrate, reconnect, cancel, busy = false, calibrationAvailable = true, visual) {
+function currentStep(topology2, inventory, session2, channel, references, reportingMultiplier, stability2, result, completedInstanceIds, select, setReference, setReportingMultiplier, check, calibrate, reconnect, cancel, busy = false, calibrationAvailable = true, visual, disabledChannels) {
   const ctCount = topology2?.ct_count ?? inventory?.channels.length ?? 6;
   const board = Math.floor((channel - 1) / 6);
   const group = Math.floor((channel - 1) / 3);
   const first = group * 3 + 1;
-  const channels = Array.from({ length: 3 }, (_2, index) => first + index).filter((value) => value <= ctCount);
+  const channels = Array.from({ length: 3 }, (_2, index) => first + index).filter((value) => value <= ctCount && !disabledChannels?.has(value));
   const recovery = session2?.gain_recovery?.target === "current" ? session2.gain_recovery : null;
   const recoveryChannels = recovery?.results[0]?.changed_channels;
   const selected = channels.filter((value) => (!recoveryChannels || recoveryChannels.includes(value)) && (references.get(value) ?? 0) > 0);
@@ -5048,6 +5057,7 @@ function currentStep(topology2, inventory, session2, channel, references, report
   })}
       </div>
       <h2>Calibrate CT${first}–CT${first + 2}</h2>
+      ${channels.length ? "" : b`<p>No enabled CTs in this group. Choose another group to calibrate.</p>`}
       <p>Leave blank to keep existing gains. Select references only for channels to calibrate.</p>
       ${visualCalibration(visual)}
       ${calibrationSourceEvidence(session2, sourceIds, "Current", completedInstanceIds)}
@@ -6539,6 +6549,7 @@ const OFFICIAL_PROJECT_REMAINDERS = /* @__PURE__ */ new Set([
 ]);
 const REBIND_TIMEOUT_MS = 1e4;
 const REBIND_RETRY_MS = 250;
+const TOTAL_GRAPH_EDIT_DELAY_MS = 200;
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 const offsetBoardLabel = (board) => board === 0 ? "Main Board" : `Add-on ${board}`;
 const meterSettings = ({ authoritative: _authoritative, warnings: _warnings, ...meter }) => meter;
@@ -6691,6 +6702,7 @@ class CircuitSetupPanel extends i$2 {
     void this.ensureApi(generation);
   }
   disconnectedCallback() {
+    window.clearTimeout(this.totalGraphTimer);
     this.readings.stop();
     ++this.connectionGeneration;
     ++this.operationGeneration;
@@ -6949,6 +6961,7 @@ class CircuitSetupPanel extends i$2 {
     this.currentSkipped = false;
   }
   selectDevice(deviceId) {
+    window.clearTimeout(this.totalGraphTimer);
     this.readings.stop();
     ++this.operationGeneration;
     this.inspectionToken = null;
@@ -7780,6 +7793,7 @@ class CircuitSetupPanel extends i$2 {
     }
   }
   setMeterConfiguration(configuration) {
+    window.clearTimeout(this.totalGraphTimer);
     this.sourceMeterConfiguration = this.selectedDeviceId && configuration.capabilities.configuration_authoritative ? { deviceId: this.selectedDeviceId, meter: structuredClone(configuration) } : null;
     this.configurationMode = configurationModeFor({
       journeyOrigin: this.journeyOrigin,
@@ -8050,6 +8064,7 @@ class CircuitSetupPanel extends i$2 {
     }}>Discard previous draft</button></aside>`;
   }
   updateDraft(channel, patch) {
+    if (this.step === "ct" && this.navigationBusy()) return;
     if (this.labelOnly) {
       if (patch.name === void 0) return;
       const original = this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory?.channels[channel - 1]?.name;
@@ -8077,11 +8092,11 @@ class CircuitSetupPanel extends i$2 {
           custom_label: draft.modelId === "custom" ? draft.name.trim() || null : null,
           burden_output_acknowledged: draft.burdenAcknowledged
         } : item)
-      });
+      }, true, patch.name !== void 0);
     }
     this.requestUpdate();
   }
-  updateCircuitConfiguration(configuration, changed = true) {
+  updateCircuitConfiguration(configuration, changed = true, debounce = false) {
     if (!this.meterConfiguration) return;
     const unchanged = JSON.stringify(configuration) === JSON.stringify(this.meterConfiguration.configuration);
     this.canonicalConfigurationChanged ||= changed;
@@ -8094,7 +8109,10 @@ class CircuitSetupPanel extends i$2 {
     this.graphError = "";
     this.totalGraphPreview = null;
     this.totalGraphState = "pending";
-    void this.refreshTotalGraph(configuration);
+    window.clearTimeout(this.totalGraphTimer);
+    if (debounce) {
+      this.totalGraphTimer = window.setTimeout(() => void this.refreshTotalGraph(configuration), TOTAL_GRAPH_EDIT_DELAY_MS);
+    } else void this.refreshTotalGraph(configuration);
     this.requestUpdate();
   }
   automaticCandidateInputs() {
@@ -8171,11 +8189,32 @@ class CircuitSetupPanel extends i$2 {
     this.error = "";
     this.announcement = "Unsupported local configuration choices discarded. Calibration gains, CT changes and package choices were kept; stored legacy proposals remain pending.";
   }
-  async refreshTotalGraph(configuration) {
+  async reloadConfigurationPlan(api, deviceId, meter, current) {
+    const fresh = await api.getMeterConfiguration(deviceId);
+    if (!current()) return false;
+    if (!fresh.capabilities.configuration_authoritative) throw new Error("Fresh configuration is not authoritative");
+    if (fresh.source_sha256 === meter.source_sha256) {
+      this.meterConfiguration = { ...meter, plan_id: fresh.plan_id };
+      if (this.sourceMeterConfiguration?.deviceId === deviceId) this.sourceMeterConfiguration = { deviceId, meter: fresh };
+      this.issuedAutomaticSettings = [...fresh.configuration.automatic_totals];
+      return true;
+    }
+    const labels = this.labelChanges();
+    this.previousDraft = quarantineDraft({ source: meter.source_sha256, meter: meter.configuration, labels });
+    this.labelEdits.clear();
+    this.packageOptionsTouched = false;
+    this.setMeterConfiguration(fresh);
+    if (this.step === "ct") this.showInventory(fresh);
+    this.announcement = "The saved configuration changed. Review your previous draft before continuing.";
+    this.requestUpdate();
+    return false;
+  }
+  async refreshTotalGraph(configuration, retry = true) {
     if (!this.api || !this.selectedDeviceId || !this.meterConfiguration?.capabilities.configuration_authoritative || this.configurationMode === "runtime_only") {
       this.totalGraphState = "invalid";
       return;
     }
+    if (this.meterConfiguration.configuration !== configuration) return;
     if (configuration.automatic_totals.some((item) => item.name !== void 0 && !item.name.trim())) {
       this.graphError = "Enter a name for the suggested total.";
       this.totalGraphPreview = null;
@@ -8227,6 +8266,17 @@ class CircuitSetupPanel extends i$2 {
       this.acceptedAutomaticInputs = this.automaticCandidateInputs();
     } catch (error) {
       if (!current()) return;
+      if (retry && error.code === "stale_handle") {
+        try {
+          if (await this.reloadConfigurationPlan(api, deviceId, meter, current)) {
+            return this.refreshTotalGraph(configuration, false);
+          }
+          return;
+        } catch (reloadError) {
+          if (!current()) return;
+          error = reloadError;
+        }
+      }
       this.totalGraphPreview = null;
       this.totalGraphState = "invalid";
       this.graphError = this.safeErrorMessage(error, "Could not check totals. Check circuit names, models and total sources, then retry.");
@@ -8448,7 +8498,7 @@ class CircuitSetupPanel extends i$2 {
   }
   async continueFromCt() {
     this.skipCircuitChanges = false;
-    if (!this.api || !this.inventory || !this.selectedDeviceId || this.pendingAction) return;
+    if (!this.api || !this.inventory || !this.selectedDeviceId || this.pendingAction || this.previousDraft) return;
     if (!this.labelOnly && this.meterConfiguration && this.totalGraphState !== "ready") return;
     if (!this.labelOnly && this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === "manage_with_helper" && !this.legacyCircuitSemanticsConfirmed) {
       return this.fail(new Error(), "Confirm that you reviewed used and unused channels and circuit roles before continuing.");
@@ -8494,8 +8544,20 @@ class CircuitSetupPanel extends i$2 {
     const deviceId = this.selectedDeviceId;
     const meter = this.meterConfiguration;
     const generation = ++this.operationGeneration;
+    this.requestUpdate();
     await this.run(async () => {
-      const transaction2 = await api.previewMeterConfiguration(deviceId, meter.plan_id, meter.source_sha256, configuration);
+      let transaction2;
+      try {
+        transaction2 = await api.previewMeterConfiguration(deviceId, meter.plan_id, meter.source_sha256, configuration);
+      } catch (error) {
+        if (error.code !== "stale_handle") throw error;
+        if (await this.reloadConfigurationPlan(api, deviceId, meter, () => this.ownsOperation(generation, api, deviceId))) {
+          this.totalGraphState = "pending";
+          await this.refreshTotalGraph(configuration, false);
+          this.announcement = "Live configuration reloaded. Review the preserved draft again.";
+        }
+        return;
+      }
       if (!this.ownsOperation(generation, api, deviceId)) return;
       this.transaction = transaction2;
       this.navigate("install-configuration");
@@ -9465,11 +9527,19 @@ class CircuitSetupPanel extends i$2 {
     if (!this.topology) return [this.groupKey(this.group)];
     return [this.groupKey(this.board * 2), this.groupKey(this.board * 2 + 1)];
   }
+  disabledCalibrationChannels() {
+    const source = this.sourceMeterConfiguration;
+    const meter = this.calibrationInventory ?? (source && source.deviceId === this.selectedDeviceId ? source.meter : null);
+    if (!meter?.capabilities.configuration_authoritative) return /* @__PURE__ */ new Set();
+    return new Set(meter.configuration.channels.filter((channel) => !channel.enabled).map((channel) => channel.channel));
+  }
   currentReferenceEntries() {
     const first = Math.floor((this.channel - 1) / 3) * 3 + 1;
     const recovery = this.session?.gain_recovery;
     const channels = recovery?.target === "current" ? recovery.results[0].changed_channels : Array.from({ length: 3 }, (_2, index) => first + index);
+    const disabled = this.disabledCalibrationChannels();
     return channels.flatMap((channel) => {
+      if (disabled.has(channel)) return [];
       const reference = this.currentReferences.get(channel);
       const multiplier = this.calibrationInventory ? this.calibrationInventory.channels[channel - 1]?.reporting_multiplier : this.drafts.get(channel)?.multiplier ?? this.inventory?.channels[channel - 1]?.reporting_multiplier ?? this.reportingMultiplier;
       return reference && reference > 0 && multiplier != null ? [{ channel, reference, reporting_multiplier: multiplier }] : [];
@@ -9703,6 +9773,8 @@ class CircuitSetupPanel extends i$2 {
     if (code === "meter_communication_failed") return this.step === "offset" ? `The selected ${board} could not verify meter-chip communication. Check the meter connection and retry. Existing recovery data is unchanged.` : "Meter-chip communication could not be verified. Check the meter connection and retry.";
     if (code === "meter_unavailable") return "The meter is offline or its ESPHome API is unreachable. Restore its connection in Home Assistant and retry.";
     if (code === "calibration_unstable") return "Readings changed. Keep the load steady and check stability again.";
+    if (code === "interrupted_gain_recovery") return "Repeat gain calibration on the affected meter groups before finishing.";
+    if (code === "partial_label_update") return "Some Home Assistant names could not be saved. Review the remaining names before retrying.";
     if (code === "offset_diagnostics_incomplete") return `Fresh offset diagnostics for the selected ${board} were incomplete. Retry to request fresh diagnostics. Existing recovery data is unchanged.`;
     if (code === "offset_chip_identity_unavailable") return `The meter-chip mapping for the selected ${board} could not be verified from the authoritative configuration. Review the source/package definitions and retry. Existing recovery data is unchanged.`;
     if (code === "offset_tables_unavailable") return `The meter did not report all offset values needed to back up this calibration stage for the selected ${board}. This can happen before the first offset calibration, even when the firmware supports offset calibration. Retry to request fresh diagnostics, or choose Skip offset calibration to continue with voltage/current calibration. Existing recovery data is unchanged.`;
@@ -9802,7 +9874,7 @@ class CircuitSetupPanel extends i$2 {
       this.configurationMode ?? "helper_managed",
       this.packageCapabilities
     );
-    if (this.step === "ct" && this.inventory) return ctInventoryStep({
+    if (this.step === "ct" && this.inventory) return b`<div ?inert=${this.pendingAction === "session"}>${ctInventoryStep({
       inventory: this.inventory,
       ...this.meterConfiguration ? { editor: this.editorState(), totalsOnly: this.totalsOpen, totalsFromHome: this.homeTotals } : {},
       impact: this.totalGraphState === "ready" ? this.meterConfiguration?.configuration_impact ?? null : null,
@@ -9817,7 +9889,7 @@ class CircuitSetupPanel extends i$2 {
       managedTotals: this.configurationMode !== "runtime_only" && this.meterConfiguration?.capabilities.configuration_authoritative === true && totalsEditable(this.meterConfiguration, "managed_advanced_totals"),
       managedTotalsReason: this.meterConfiguration?.capabilities.reason_codes.join(", ") ?? "",
       allowPreserveExistingGain: this.configurationMode === "legacy_editable",
-      continueAllowed: this.labelOnly || (!this.meterConfiguration || this.totalGraphState === "ready") && (this.configurationMode !== "legacy_editable" || this.existingConfigurationChoice !== "manage_with_helper" || this.labelOnly || this.legacyCircuitSemanticsConfirmed),
+      continueAllowed: !this.previousDraft && (this.labelOnly || (!this.meterConfiguration || this.totalGraphState === "ready") && (this.configurationMode !== "legacy_editable" || this.existingConfigurationChoice !== "manage_with_helper" || this.labelOnly || this.legacyCircuitSemanticsConfirmed)),
       totals: this.meterConfiguration?.totals ?? null,
       nativeTotalsReadable: this.meterConfiguration?.capabilities.native_totals_readable === true,
       nativeTotalsWritable: Boolean(this.meterConfiguration && totalsEditable(this.meterConfiguration, "native_totals_writable")),
@@ -9887,7 +9959,7 @@ class CircuitSetupPanel extends i$2 {
         this.skipCircuitChanges = true;
         this.navigate("calibration-plan");
       } } : {}
-    });
+    })}</div>`;
     if (this.step === "save-calibration" && !this.transaction && this.offsetRecoveryPending()) return offsetPersistence({
       offsetFinalization: this.offsetFinalization,
       restartResult: this.restartResult,
@@ -10058,7 +10130,8 @@ class CircuitSetupPanel extends i$2 {
       () => void this.cancelSession(),
       this.navigationBusy(),
       this.gainTargetAllowed("current", this.currentReferenceEntries().map((item) => String(item.channel))),
-      this.liveCalibration("current")
+      this.liveCalibration("current"),
+      this.disabledCalibrationChannels()
     )}
       ${this.calibrationContinuation("current")}
        <footer class="action-footer offset-footer"><button class="secondary" ?disabled=${this.navigationBusy() || this.session?.gain_recovery} @click=${() => this.back()}>Back</button>

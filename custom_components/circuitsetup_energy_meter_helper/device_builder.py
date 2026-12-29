@@ -15,6 +15,9 @@ from urllib.parse import urlsplit
 from aiohttp import WSMessage, WSMessageTypeError, WSMsgType
 from awesomeversion import AwesomeVersion
 
+_REQUEST_TIMEOUT = 30.0
+_JOB_IDLE_TIMEOUT = 180.0
+
 
 async def _wait_for_owned_cleanup[T](task: asyncio.Task[T]) -> bool:
     """Finish owned cleanup before reporting repeated caller cancellation."""
@@ -166,7 +169,11 @@ class DeviceBuilderClient:
         async with self._connect_lock:
             if self._ws is not None or self._listener is not None:
                 raise ConnectionError("Device Builder is already connected")
-            await self._async_connect(self._lifecycle_generation)
+            try:
+                async with asyncio.timeout(_REQUEST_TIMEOUT):
+                    await self._async_connect(self._lifecycle_generation)
+            except TimeoutError as error:
+                raise ConnectionError("Device Builder connection timed out") from error
 
     async def _async_connect(self, generation: int) -> None:
         connection = self._connect(f"{self._base_url}/ws")
@@ -197,10 +204,10 @@ class DeviceBuilderClient:
                     raise ConnectionError("Device Builder requires an issued bearer token")
                 future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
                 self._pending["0"] = future
-                await websocket.send_json(
-                    {"command": "auth", "message_id": "0", "args": {"token": self._token}}
-                )
                 try:
+                    await websocket.send_json(
+                        {"command": "auth", "message_id": "0", "args": {"token": self._token}}
+                    )
                     await future
                 finally:
                     self._pending.pop("0", None)
@@ -241,7 +248,8 @@ class DeviceBuilderClient:
         if listener is not None and not listener.done():
             listener.cancel()
             await asyncio.gather(listener, return_exceptions=True)
-        await websocket.close()
+        async with asyncio.timeout(_REQUEST_TIMEOUT):
+            await websocket.close()
 
     async def async_disconnect(self) -> None:
         """Close the websocket and fail all outstanding callers."""
@@ -273,7 +281,13 @@ class DeviceBuilderClient:
             self._listener = None
             self._fail_pending()
             return
-        await websocket.close()
+        close_timed_out = False
+        try:
+            async with asyncio.timeout(_REQUEST_TIMEOUT):
+                await websocket.close()
+        except TimeoutError:
+            # Detach the dead socket even if the peer skips the close handshake.
+            close_timed_out = True
         if listener is not None and not listener.done():
             listener.cancel()
             await asyncio.gather(listener, return_exceptions=True)
@@ -283,6 +297,22 @@ class DeviceBuilderClient:
             self._ready = False
             self._ws = None
         self._fail_pending()
+        if close_timed_out:
+            raise ConnectionError("Device Builder close timed out")
+
+    async def _send_and_wait[T](
+        self, websocket: WebSocket, message: dict[str, Any],
+        future: asyncio.Future[T], deadline: asyncio.Timeout,
+    ) -> T:
+        try:
+            async with deadline:
+                await websocket.send_json(message)
+                return await future
+        except TimeoutError as error:
+            future.cancel()
+            if self._ws is websocket:
+                await self.async_disconnect()
+            raise ConnectionError("Device Builder response timed out") from error
 
     async def async_command(self, command: str, args: dict[str, Any]) -> Any:
         """Send one pinned protocol command and await its matching envelope."""
@@ -294,10 +324,10 @@ class DeviceBuilderClient:
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[message_id] = future
         try:
-            await websocket.send_json(
-                {"command": command, "message_id": message_id, "args": args}
+            return await self._send_and_wait(
+                websocket, {"command": command, "message_id": message_id, "args": args},
+                future, asyncio.timeout(_REQUEST_TIMEOUT),
             )
-            return await future
         finally:
             self._pending.pop(message_id, None)
 
@@ -320,10 +350,14 @@ class DeviceBuilderClient:
         ninja_total = 0
         last_percentages: dict[JobProgressStage, int] = {}
         last_stage: JobProgressStage | None = None
+        deadline = asyncio.timeout(_JOB_IDLE_TIMEOUT)
 
         def handle(event: dict[str, Any]) -> None:
             nonlocal ninja_total, last_stage
+            if future.done() or deadline.expired():
+                return
             if event["event"] == "output":
+                deadline.reschedule(asyncio.get_running_loop().time() + _JOB_IDLE_TIMEOUT)
                 line = str(event.get("data", ""))
                 output.append(line)
                 del output[: -self._output_tail_size]
@@ -352,10 +386,11 @@ class DeviceBuilderClient:
         self._stream_handlers[message_id] = handle
         self._stream_futures[message_id] = future
         try:
-            await websocket.send_json(
-                {"command": command, "message_id": message_id, "args": args}
+            result = await self._send_and_wait(
+                websocket, {"command": command, "message_id": message_id, "args": args},
+                future, deadline,
             )
-            return await future, tuple(output)
+            return result, tuple(output)
         finally:
             self._stream_handlers.pop(message_id, None)
             self._stream_futures.pop(message_id, None)
@@ -532,6 +567,8 @@ class DeviceBuilderClient:
                     )
                 elif "result" in message:
                     future.set_result(message["result"])
+                else:
+                    future.set_exception(ConnectionError("Device Builder returned an invalid response"))
         finally:
             if self._ws is websocket:
                 self._ready = False

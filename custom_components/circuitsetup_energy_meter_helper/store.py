@@ -17,8 +17,9 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
 from homeassistant.util.json import load_json
 
-from .ct_catalog import REPORTING_MULTIPLIERS
+from .ct_catalog import REPORTING_MULTIPLIERS, physical_custom_gain
 from .meter_configuration import (
+    MAX_VOLTAGE_REFERENCES,
     AggregateTotalSource,
     AutomaticTotalSettings,
     BoardTotalSettings,
@@ -655,8 +656,10 @@ class StoredMeterConfiguration:
                 or selection.reporting_multiplier
                 != channels[selection.channel].reporting_multiplier
                 or channels[selection.channel].model_id == "custom"
-                and selection.raw_gain_ct
-                != channels[selection.channel].custom_gain_ct
+                and channels[selection.channel].custom_gain_ct != physical_custom_gain(
+                    selection.raw_gain_ct, selection.reporting_multiplier,
+                    channels[selection.channel].custom_gain_ct,
+                )
                 for selection in self.ct_selections
             )
         ):
@@ -794,6 +797,42 @@ def _meter_record_fingerprint(mac: str, meters: dict[str, Any]) -> str:
         sort_keys=True, separators=(",", ":"), allow_nan=False,
     )
     return sha256(payload.encode()).hexdigest()
+
+
+def _with_source_identity(
+    meter: dict[str, Any], record: StoredMeterRecord,
+) -> dict[str, Any]:
+    """Attach the verified Builder identity to a calibration-only record."""
+    if not meter.keys() <= {
+        "interrupted_session", "verified_calibration", "last_verified_calibration_at",
+    }:
+        return meter
+    if meter.get("verified_calibration") is not None:
+        verified = _deserialize_verified_calibration(record.mac, meter["verified_calibration"])
+        topology = record.topology
+        if (
+            topology is None
+            or verified.topology_addon_count != topology.addon_count
+            or verified.topology_project_name != topology.project_name
+            or verified.topology_connection_type != topology.connection_type
+            or verified.topology_voltage_layout != topology.voltage_layout
+            or verified.config_filename is not None and (
+                verified.config_filename != record.config_filename
+                or verified.config_sha256 != record.config_sha256
+            )
+        ):
+            raise ValueError("verified calibration does not match the source")
+    return {**serialize_meter_record(record), **meter}
+
+
+def _handoff_calibration(meter: dict[str, Any]) -> Any:
+    """An unverified gain write supersedes any earlier handoff authority."""
+    marker = meter.get("interrupted_session")
+    if marker is not None and (
+        not isinstance(marker, dict) or marker.get("state") in ("gain_active", "flash_saved")
+    ):
+        return None
+    return meter.get("verified_calibration")
 
 
 def _verified_meter_record(
@@ -1008,7 +1047,7 @@ def _deserialize_meter_configuration_payload(
     )
     if not isinstance(raw_meter["voltage_references"], list) or not 1 <= len(
         raw_meter["voltage_references"]
-    ) <= min(8, topology.group_count):
+    ) <= min(MAX_VOLTAGE_REFERENCES, topology.group_count):
         raise TypeError("stored meter configuration meter is invalid")
     references: list[VoltageReferenceConfig] = []
     for raw_reference in raw_meter["voltage_references"]:
@@ -1394,13 +1433,12 @@ class HelperStore:
             if not isinstance(records, dict):
                 raise TypeError("invalid install recovery storage")
             current = records.get(mac)
-            if checkpoint is None and current is not None and (
-                not isinstance(current, dict)
-                or current.get("transaction_id") != transaction_id
-            ):
-                raise ValueError("another install requires recovery")
             if checkpoint is None:
-                records.pop(mac, None)
+                if mac not in records:
+                    return
+                if not isinstance(current, dict) or current.get("transaction_id") != transaction_id:
+                    raise ValueError("another install requires recovery")
+                del records[mac]
                 if not records:
                     data.pop("install_recovery")
             else:
@@ -1496,6 +1534,7 @@ class HelperStore:
             calibration = meter.get("verified_calibration")
             if isinstance(calibration, dict) and calibration.get("source_handoff_firmware_installed"):
                 meter.pop("verified_calibration")
+                meter.pop("last_verified_calibration_at", None)
             await self._store.async_save_verified(data)
 
     async def async_get_ct_selections(self, mac: str) -> tuple[StoredCTSelection, ...]:
@@ -1584,14 +1623,8 @@ class HelperStore:
             data = await self.async_load()
             meters = data.setdefault("meters", {})
             raw_meter = meters.get(mac)
-            if (
-                record is not None
-                and isinstance(raw_meter, dict)
-                and raw_meter.keys() <= {"interrupted_session"}
-            ):
-                # Recovery can exist before any configuration was adopted. Seed
-                # identity from the verified source while retaining its marker.
-                raw_meter = {**serialize_meter_record(record), **raw_meter}
+            if record is not None and isinstance(raw_meter, dict):
+                raw_meter = _with_source_identity(raw_meter, record)
             if expected_record_fingerprint is not None:
                 if (
                     record is None
@@ -1626,7 +1659,7 @@ class HelperStore:
                     _current_topology(raw_meter)
                     preserved = {
                         key: deepcopy(raw_meter[key])
-                        for key in ("interrupted_session", "verified_calibration")
+                        for key in ("interrupted_session", "verified_calibration", "last_verified_calibration_at")
                         if key in raw_meter
                     }
                     raw_meter = {**serialize_meter_record(record), **preserved}
@@ -1641,6 +1674,7 @@ class HelperStore:
             calibration = meters[mac].get("verified_calibration")
             if isinstance(calibration, dict) and calibration.get("source_handoff_firmware_installed"):
                 meters[mac].pop("verified_calibration")
+                meters[mac].pop("last_verified_calibration_at", None)
             await self._store.async_save_verified(data)
 
     async def async_save_verified_meter_configuration_and_mark_verified_calibration_installed(
@@ -1664,7 +1698,9 @@ class HelperStore:
             raw_meter = meters.get(mac)
             if not isinstance(raw_meter, dict):
                 return False
-            raw_calibration = raw_meter.get("verified_calibration")
+            if record is not None:
+                raw_meter = _with_source_identity(raw_meter, record)
+            raw_calibration = _handoff_calibration(raw_meter)
             if raw_calibration is None:
                 return False
             calibration = _deserialize_verified_calibration(mac, raw_calibration)
@@ -1735,16 +1771,18 @@ class HelperStore:
             raw_meter = data.setdefault("meters", {}).get(mac)
             if not isinstance(raw_meter, dict):
                 return False
+            if not isinstance(record, StoredMeterRecord):
+                return False
+            raw_meter = _with_source_identity(raw_meter, record)
             if (
-                not isinstance(record, StoredMeterRecord)
-                or record.mac != mac
+                record.mac != mac
                 or record.config_sha256 != expected_source_sha256
                 or record.topology is None
                 or _topology_identity(_current_topology(raw_meter))
                 != _topology_identity(_current_topology(serialize_meter_record(record)))
             ):
                 return False
-            raw_calibration = raw_meter.get("verified_calibration")
+            raw_calibration = _handoff_calibration(raw_meter)
             if raw_calibration is None:
                 return False
             calibration = _deserialize_verified_calibration(mac, raw_calibration)
@@ -1774,6 +1812,7 @@ class HelperStore:
             raw_meter["ct_selections"] = serialized_selections
             raw_meter.pop("meter_configuration", None)
             raw_calibration["source_handoff_firmware_installed"] = True
+            data["meters"][mac] = raw_meter
             await self._store.async_save_verified(data)
             return True
 
@@ -1867,6 +1906,7 @@ class HelperStore:
                 return expected_record_fingerprint
             # Copy before saving so a failed save cannot make a retry skip revocation.
             data["meters"][mac] = {**meter, "verified_calibration": None}
+            data["meters"][mac].pop("last_verified_calibration_at", None)
             await self._store.async_save_verified(data)
             return (
                 _meter_record_fingerprint(mac, data["meters"])
@@ -1882,7 +1922,7 @@ class HelperStore:
             return False
         async with self._update_lock:
             data = await self.async_load()
-            raw = data.get("meters", {}).get(mac, {}).get("verified_calibration")
+            raw = _handoff_calibration(data.get("meters", {}).get(mac, {}))
             if raw is None:
                 return False
             record = _deserialize_verified_calibration(mac, raw)
@@ -1905,7 +1945,7 @@ class HelperStore:
         mac = canonical_mac(mac)
         async with self._update_lock:
             data = await self.async_load()
-            raw = data.get("meters", {}).get(mac, {}).get("verified_calibration")
+            raw = _handoff_calibration(data.get("meters", {}).get(mac, {}))
             if raw is None:
                 return False
             record = _deserialize_verified_calibration(mac, raw)

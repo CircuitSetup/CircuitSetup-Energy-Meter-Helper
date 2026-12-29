@@ -14,6 +14,7 @@ from custom_components.circuitsetup_energy_meter_helper.meter_config_mutator imp
 )
 from custom_components.circuitsetup_energy_meter_helper.meter_configuration import (
     AggregateTotalSource,
+    AutomaticTotalSettings,
     ChannelTotalSource,
     CircuitAggregate,
     CircuitRole,
@@ -32,6 +33,77 @@ from custom_components.circuitsetup_energy_meter_helper.workflow import (
     WorkflowHandleError,
 )
 from tests.totals_browser_fixture import MAC, Fixture
+
+
+def test_preview_transports_every_overlap_with_all_automatic_pairs_enabled():
+    async def run():
+        fixture = Fixture()
+        await fixture.initialize("main-only", addons=6)
+        helper = fixture.workflow
+        inventory = await helper.async_get_meter_configuration("meter-1")
+        args = ("meter-1", inventory["plan_id"], inventory["source_sha256"])
+        current = inventory["configuration"]
+        channels = tuple(
+            replace(ct, name=f"Appliance {(ct.channel + 1) // 2} L{2 - ct.channel % 2}")
+            for ct in current.channels
+        )
+        candidates = (await helper.async_preview_total_graph(*args, replace(current, channels=channels)))["automatic_candidates"]
+        requested = replace(
+            current, channels=channels,
+            automatic_totals=tuple(AutomaticTotalSettings(item.candidate_id, True, item.recommended_outputs)
+                                   for item in candidates),
+            aggregates=tuple(CircuitAggregate(
+                f"report{i}", f"Report {i}", CircuitRole.CUSTOM,
+                tuple(ChannelTotalSource("channel", ct.channel) for ct in channels),
+                MeasurementMethod.DIRECT, EnergyMode.NONE, TotalOutputSettings(True, True, False),
+            ) for i in range(32)),
+        )
+        response = await helper.async_preview_total_graph(*args, requested)
+        warnings = response["graph"]["independent_overlap_warnings"]
+        assert len(warnings) == 496 + 32 * 21
+        with pytest.raises(ValueError, match="too large"):
+            sanitize_payload(response)
+        transported = sanitize_payload(response, allow_total_graph=True)
+        assert transported["graph"]["independent_overlap_warnings"] == warnings
+
+    asyncio.run(run())
+
+
+def test_preview_computes_off_loop_and_discards_superseded_results(monkeypatch):
+    from threading import get_ident
+
+    from custom_components.circuitsetup_energy_meter_helper import workflow
+
+    async def run():
+        fixture = Fixture()
+        await fixture.initialize("main-only", addons=6)
+        helper = fixture.workflow
+        raw = await helper.async_get_meter_configuration("meter-1")
+        args = ("meter-1", raw["plan_id"], raw["source_sha256"], raw["configuration"])
+        loop_thread = get_ident()
+        compute = workflow.estimate_configuration_impact
+        workers = []
+
+        def observed(*args, **kwargs):
+            workers.append(get_ident())
+            return compute(*args, **kwargs)
+
+        monkeypatch.setattr(workflow, "estimate_configuration_impact", observed)
+        monkeypatch.setattr(helper._hass, "async_add_executor_job", asyncio.to_thread)
+        result = await helper.async_preview_total_graph(*args)
+        assert result["configuration_impact"].enabled_channel_count == 42
+        assert workers and loop_thread not in workers
+
+        async def discard_during_compute(target, *values):
+            result = await asyncio.to_thread(target, *values)
+            helper._discard_device_plans(helper._mac("meter-1"))
+            return result
+
+        monkeypatch.setattr(helper._hass, "async_add_executor_job", discard_during_compute)
+        with pytest.raises(workflow.WorkflowHandleError):
+            await helper.async_preview_total_graph(*args)
+
+    asyncio.run(run())
 
 
 async def report_response(operation: str, *, addons: int = 6, label_padding: int = 0,

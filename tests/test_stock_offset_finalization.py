@@ -1482,9 +1482,8 @@ def test_real_store_persistence_failure_never_grants_offset_receipt(
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
-            assert (
-                await manager.async_confirm_install(review.transaction_id, "admin")
-            ).state.value == "failed"
+            status = await manager.async_confirm_install(review.transaction_id, "admin")
+            assert status.state.value == ("failed" if phase == "preparation" else "rolled_back")
         lease = await sessions.async_acquire_calibration(MAC)
         try:
             retained = await recovery.async_load(lease)

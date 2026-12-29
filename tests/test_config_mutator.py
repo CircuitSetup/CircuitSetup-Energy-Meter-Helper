@@ -1795,6 +1795,25 @@ def test_power_quality_scaling_uses_managed_phase_overrides() -> None:
     assert "phase_angle:\n        filters:" not in plan.proposed_content
 
 
+def test_disable_power_quality_keeps_existing_ct_scaling() -> None:
+    snapshot = _package_snapshot()
+    topology = _two_board_topology()
+    before = build_ct_mutation(
+        snapshot, topology, (CTChangeRequest(1, "CT 1", "sct_006_20a_25ma", 4),),
+        package_options={"power_quality": (True, False), "status_fields": (False, False)},
+    ).proposed_content
+    snapshot = replace(snapshot, content=before, sha256=sha256(before.encode()).hexdigest())
+    after = build_ct_mutation(
+        snapshot, topology, (),
+        package_options={"power_quality": (False, False), "status_fields": (False, False)},
+    ).proposed_content
+    assert "      current:\n        filters:\n          - multiply: 4\n" in after
+    assert "      reactive_power:" not in after
+    assert config_mutator.package_options_from_document(
+        ESPHomeConfigDocument.parse(after), topology,
+    )["power_quality"] == (False, False)
+
+
 def test_generalized_meter_preview_scales_addon_power_quality_and_consumption_energy() -> None:
     """The meter workflow emits the real scaled PQ and aggregate configuration."""
     topology = _two_board_topology()
@@ -2208,6 +2227,28 @@ def _native_total_setup(
     assert current.capabilities.native_totals_writable
     assert current.configuration.aggregates == ()
     return snapshot, topology, current
+
+
+@pytest.mark.parametrize("stored_metadata", [True, False])
+def test_custom_gain_retains_physical_scale_when_reporting_range_changes(stored_metadata: bool) -> None:
+    snapshot, topology, inventory = _native_total_setup(0)
+    original = inventory.configuration
+    ct = replace(original.channels[0], model_id="custom", custom_gain_ct=20000,
+        custom_label="Custom CT", burden_output_acknowledged=True, reporting_multiplier=2.0)
+    requested = replace(original, channels=(ct, *original.channels[1:]))
+    plan = build_meter_configuration_mutation(snapshot, topology, inventory, requested)
+    proposed_sha = sha256(plan.proposed_content.encode()).hexdigest()
+    snapshot = replace(snapshot, content=plan.proposed_content, sha256=proposed_sha)
+    record = StoredMeterConfiguration(proposed_sha, requested.meter, requested.channels,
+        requested.default_totals, (), (), requested.power_quality, requested.status_fields)
+    inventory = _inventory(snapshot, topology, stored=record if stored_metadata else None)
+    current = inventory.configuration
+    ct = current.channels[0]
+    assert ct.custom_gain_ct == 20000
+    requested = replace(current, channels=(replace(ct, reporting_multiplier=4.0,
+        burden_output_acknowledged=True), *current.channels[1:]))
+    plan = build_meter_configuration_mutation(snapshot, topology, inventory, requested)
+    assert ESPHomeConfigDocument.parse(plan.proposed_content).substitutions["current_cal_ct1"].value == "5000"
 
 
 @pytest.mark.parametrize("formula", ("id(ct1Watts).state + id(ct2Watts).state", "(id(ct1Watts).state + id(ct2Watts).state)", "id(ct1Watts).state * 2"))

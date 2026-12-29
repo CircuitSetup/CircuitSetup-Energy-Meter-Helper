@@ -339,6 +339,18 @@ describe("explicit totals adoption and migration transactions", () => {
     return { meter, panel, state, calls };
   };
 
+  it("explains interrupted gains and keeps the current step available to rerun calibration", async () => {
+    const { panel, state } = await prepare({
+      complete_calibration_without_changes: Object.assign(new Error("internal"), { code: "interrupted_gain_recovery" }),
+    }, false);
+    state.session = { ...session, calibration_plan: "standard" };
+    panel.showState("current");
+    await state.finishCurrent();
+    await panel.updateComplete;
+    expect(text(panel)).toContain("Repeat gain calibration on the affected meter groups before finishing.");
+    expect(panel.shadowRoot!.querySelector('[data-current-reference="1"]')).toBeTruthy();
+  });
+
   it("keeps detected total controls read-only until explicit adoption without load-time mutation", async () => {
     const { panel, state, calls } = await prepare();
     await openTotalsForTest(panel);
@@ -705,6 +717,102 @@ afterEach(() => {
 });
 
 describe("server-authoritative total graph", () => {
+  const graphResponse = (meter: ReturnType<typeof meterResponse>) => ({
+    plan_id: meter.plan_id, source_sha256: meter.source_sha256,
+    automatic_candidates: [], automatic_totals: [], stale_automatic_total_settings: [],
+    configuration_impact: meter.configuration_impact,
+    graph: { native_visibility: [], ordered_nodes: [], leaf_channels: {}, independent_overlap_warnings: [] },
+  });
+
+  it("freezes the CT editor while opening the reviewed transaction", async () => {
+    const meter = meterResponse();
+    let finishReview!: (value: unknown) => void;
+    const hass = makeHass({ setup_status: { state: "no_device", devices: [] }, preview_total_graph: graphResponse(meter) });
+    const call = hass.callWS.bind(hass);
+    hass.callWS = <T>(message: Record<string, unknown>): Promise<T> => String(message.type).endsWith("/preview_meter_configuration")
+      ? new Promise<T>(resolve => { finishReview = response => resolve(response as T); }) : call<T>(message);
+    const panel = await mount(hass);
+    const state = panel as unknown as { selectedDeviceId: string; step: string;
+      setMeterConfiguration(value: typeof meter): void; updateCircuitConfiguration(value: MeterConfigurationRequest): void;
+      continueFromCt(): Promise<void> };
+    state.selectedDeviceId = "meter-1";
+    state.setMeterConfiguration(meter);
+    panel.showInventory(meter);
+    state.updateCircuitConfiguration({ ...meter.configuration, channels: meter.configuration.channels.map(channel =>
+      channel.channel === 1 ? { ...channel, name: "First review name" } : channel) });
+    await tick();
+    const reviewing = state.continueFromCt();
+    await panel.updateComplete;
+    expect(panel.shadowRoot!.querySelector('[aria-label="CT1 name"]')?.closest("[inert]")).toBeTruthy();
+    finishReview({ transaction_id: "1".repeat(32), state: "previewed", source_sha256: meter.source_sha256,
+      changes: [], redacted_diff: "First review name", rollback_available: true, evidence: [], progress: [],
+      validation_detail: null, upload_progress: [], purpose: "install_configuration",
+      aggregate_entity_mismatch: false, full_meter_configuration_verified: true });
+    await reviewing;
+    expect(state.step).toBe("install-configuration");
+    expect(text(panel)).toContain("First review name");
+  });
+
+  it.each([false, true])("reloads expired validation without applying draft to a different source (%s)", async sourceChanged => {
+    const original = meterResponse();
+    const fresh = meterResponse();
+    fresh.plan_id = "d".repeat(32);
+    if (sourceChanged) fresh.source_sha256 = "f".repeat(64);
+    const graphPlans: unknown[] = [];
+    const hass = makeHass({ setup_status: { state: "no_device", devices: [] }, get_meter_configuration: fresh });
+    const call = hass.callWS.bind(hass);
+    hass.callWS = async <T>(message: Record<string, unknown>): Promise<T> => {
+      if (!String(message.type).endsWith("/preview_total_graph")) return call<T>(message);
+      graphPlans.push(message.plan_id);
+      if (message.plan_id === original.plan_id) throw Object.assign(new Error("plan expired"), { code: "stale_handle" });
+      return graphResponse(fresh) as T;
+    };
+    const panel = await mount(hass);
+    const state = panel as unknown as { selectedDeviceId: string; totalGraphState: string; meterConfiguration: typeof fresh;
+      setMeterConfiguration(value: typeof fresh): void; updateCircuitConfiguration(value: MeterConfigurationRequest): void };
+    state.selectedDeviceId = "meter-1";
+    state.setMeterConfiguration(original);
+    panel.showInventory(original);
+    state.updateCircuitConfiguration({ ...original.configuration, channels: original.configuration.channels.map(channel =>
+      channel.channel === 1 ? { ...channel, name: "Unsaved draft name" } : channel) });
+    await tick();
+    await panel.updateComplete;
+    expect(graphPlans).toEqual(sourceChanged ? [original.plan_id] : [original.plan_id, fresh.plan_id]);
+    expect(state.meterConfiguration.plan_id).toBe(fresh.plan_id);
+    expect(state.meterConfiguration.configuration.channels[0]!.name).toBe(sourceChanged ? "CT1" : "Unsaved draft name");
+    if (sourceChanged) expect(text(panel)).toContain("Previous edits have not been applied");
+    else expect(state.totalGraphState).toBe("ready");
+  });
+
+  it("validates a burst of CT name edits in one request with the latest name", async () => {
+    const meter = meterResponse();
+    const configurations: MeterConfigurationRequest[] = [];
+    const hass = makeHass({ setup_status: { state: "no_device", devices: [] } });
+    const call = hass.callWS.bind(hass);
+    hass.callWS = async <T>(message: Record<string, unknown>): Promise<T> => {
+      if (!String(message.type).endsWith("/preview_total_graph")) return call<T>(message);
+      configurations.push(message.configuration as MeterConfigurationRequest);
+      return graphResponse(meter) as T;
+    };
+    const panel = await mount(hass);
+    const state = panel as unknown as { selectedDeviceId: string; totalGraphState: string;
+      setMeterConfiguration(value: typeof meter): void };
+    state.selectedDeviceId = "meter-1";
+    state.setMeterConfiguration(meter);
+    panel.showInventory(meter);
+    await panel.updateComplete;
+    const name = panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="CT1 name"]')!;
+    for (const value of ["S", "Sa", "Saw"]) {
+      name.value = value;
+      name.dispatchEvent(new Event("input"));
+      await panel.updateComplete;
+    }
+    expect(state.totalGraphState).toBe("pending");
+    expect(configurations).toHaveLength(0);
+    await vi.waitFor(() => expect(state.totalGraphState).toBe("ready"));
+    expect(configurations.map(configuration => configuration.channels[0]!.name)).toEqual(["Saw"]);
+  });
+
   it.each(["role", "name", "enabled", "collision", "device", "plan", "hash", "connection"] as const)(
     "withholds previously issued repair candidates after %s changes", async (change) => {
       const response = meterResponse();
@@ -3194,6 +3302,27 @@ describe("CircuitSetup panel", () => {
     expect(panel.shadowRoot?.querySelector("h1")?.textContent).toBe(heading);
   });
 
+  it("uses saved CT enablement for calibration and keeps physical group numbering", async () => {
+    const meter = meterResponse();
+    Object.assign(meter.configuration.channels[5]!, { enabled: false, role: "unused" });
+    const panel = await mount(makeHass({ setup_status: { state: "no_device", devices: [] } }));
+    const state = panel as unknown as Record<string, unknown> & {
+      setMeterConfiguration(value: typeof meter): void;
+      currentReferenceEntries(): Array<{ channel: number }>;
+    };
+    state.selectedDeviceId = "meter-1";
+    state.setMeterConfiguration(meter);
+    state.topology = meter.topology;
+    state.calibrationPlan = "standard";
+    state.channel = 4;
+    state.currentReferences = new Map([[4, 5], [6, 5]]);
+    panel.showState("current");
+    await panel.updateComplete;
+    expect(panel.shadowRoot?.querySelector('[data-current-reference="4"]')).toBeTruthy();
+    expect(panel.shadowRoot?.querySelector('[data-current-reference="6"]')).toBeNull();
+    expect(state.currentReferenceEntries().map(({ channel }) => channel)).toEqual([4]);
+  });
+
   it("serializes current stability and calibration requests and releases the guard", async () => {
     let resolveCheck!: (value: unknown) => void;
     let resolveCalibration!: (value: unknown) => void;
@@ -4812,9 +4941,10 @@ describe("CircuitSetup panel", () => {
     expect(summary?.textContent).toContain("Detected 1 boards and 6 CTs on wifi.");
     expect(summary?.textContent).toContain("Hardware evidence agrees.");
     expect(summary?.textContent).not.toContain(device.project_name);
-    const details = [...panel.shadowRoot?.querySelectorAll<HTMLDetailsElement>("details") ?? []].find((details) => details.querySelector(":scope > summary")?.textContent === "Technical details");
+    const details = panel.shadowRoot?.querySelector(".evidence-table")?.closest("details");
     expect(details?.open).toBe(false);
-    expect(details?.querySelector("summary")?.textContent).toBe("Technical details");
+    expect(details?.firstElementChild?.localName).toBe("summary");
+    expect(details?.firstElementChild?.textContent).toBe("Technical details");
     expect(details?.querySelector(".evidence-table")).not.toBeNull();
     expect(panel.shadowRoot?.querySelector("[data-action=continue]")).not.toBeNull();
   });
@@ -5232,10 +5362,10 @@ describe("CircuitSetup panel", () => {
       selection_verified_against_config: false, stored_selection_present: false });
   });
 
-  it("keeps label-only edits out of every firmware control and preview route", async () => {
+  it.each(["updated", "failed"] as const)("keeps %s legacy label edits out of every firmware control and preview route", async (labelState) => {
     const messages: Record<string, unknown>[] = [];
     const hass = makeHass({ setup_status: { state: "device_discovered", devices: [device] },
-      set_ha_labels: { mode: "home_assistant_labels", results: [{ channel: 1, state: "updated" }] },
+      set_ha_labels: { mode: "home_assistant_labels", results: [{ channel: 1, state: labelState }] },
       get_active_work: { session: null, transaction: null, verified_calibration: null },
       start_session: { session_id: "session", device_id: "meter-1", state: "safety_required",
         safety_acknowledged: false, preflight: { issues: [], zeroed_roles: [] } } });
@@ -5279,7 +5409,13 @@ describe("CircuitSetup panel", () => {
     expect(messages.map((message) => String(message.type).split("/").at(-1))).toContain("set_ha_labels");
     expect(messages.map((message) => String(message.type).split("/").at(-1))).not.toContain("preview_ct_config");
     expect(messages.map((message) => String(message.type).split("/").at(-1))).not.toContain("start_session");
-    expect(panel.shadowRoot?.querySelector("h1")?.textContent).toBe("Calibration — optional");
+    if (labelState === "updated") {
+      expect(panel.shadowRoot?.querySelector("h1")?.textContent).toBe("Calibration — optional");
+    } else {
+      expect(panel.shadowRoot?.querySelector("[role=alert]")?.textContent)
+        .toContain("Some Home Assistant names could not be saved. Review the remaining names before retrying.");
+      expect(panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="CT1 name"]')?.value).toBe("Kitchen mains");
+    }
   });
 
   it.each([

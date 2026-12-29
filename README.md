@@ -2,7 +2,9 @@
 
 ## Installation and updates
 
-Requires Home Assistant 2026.8.0 or newer.
+Requires Home Assistant 2026.8.0 or newer. The Helper panel and its WebSocket
+commands require a Home Assistant administrator account. This includes live
+readings, setup status and recovery information.
 
 ### Home Assistant 2026.11 and newer
 

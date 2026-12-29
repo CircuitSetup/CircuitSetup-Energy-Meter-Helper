@@ -14,3 +14,4 @@ ESPHOME_DEVICE_BUILDERS = {
 }
 DATA_PANEL_REBIND_ENTRY_ID = "_panel_rebind_entry_id"
 SETUP_LATER = "setup_later"
+METER_UPDATE_INTERVALS = (1, 2, 5, 10, 30, 60)

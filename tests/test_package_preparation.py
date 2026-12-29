@@ -868,6 +868,7 @@ def test_admitted_custom_meter_calibrates_only_from_its_verified_source(source_r
             "meter_main1", voltage_changes=(True, True, True), reference_voltages=(120., 120., 120.)
         ))
         store = SimpleNamespace(
+            async_get_interrupted_session=AsyncMock(return_value=None),
             async_save_interrupted_session=AsyncMock(),
             async_finalize_verified_calibration=AsyncMock(),
             async_get_meter_configuration=AsyncMock(return_value=None),

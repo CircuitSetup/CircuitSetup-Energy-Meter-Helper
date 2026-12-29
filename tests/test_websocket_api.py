@@ -228,6 +228,7 @@ async def _native_only_workflow(
     class Api:
         entities = _native_entities(addon_count)
         connection_generation = 1
+        meter_update_interval_s = 5
 
         async def async_connect(self) -> None:
             return None
@@ -2135,7 +2136,7 @@ substitutions:
         )
         monkeypatch.setattr(
             "custom_components.circuitsetup_energy_meter_helper.workflow.bind_meter",
-            lambda *args: fake_binding,
+            lambda *args, **kwargs: fake_binding,
         )
 
         async def preflight(*args: Any) -> PreflightResult:
@@ -2230,6 +2231,8 @@ def test_native_only_session_starts_without_yaml_identity(
 ) -> None:
     async def run() -> None:
         workflow, _binding, _sessions = await _native_only_workflow(monkeypatch)
+        assert workflow._api is not None
+        workflow._api.meter_update_interval_s = 30
 
         status = await workflow.async_start_session("meter")
 
@@ -2238,7 +2241,8 @@ def test_native_only_session_starts_without_yaml_identity(
         assert handle.configuration is None
         assert handle.substitutions == {}
         assert handle.meter_configuration is None
-        assert handle.timing_policy == CalibrationTimingPolicy(5, 3)
+        assert handle.timing_policy == CalibrationTimingPolicy(30, 3)
+        assert handle.timing_policy.sensor_window_timeout_s > 90
         await workflow.async_close()
 
     asyncio.run(run())
@@ -2360,7 +2364,7 @@ def test_builder_session_uses_legacy_snapshot_configuration_for_calibration(
         )
         monkeypatch.setattr(
             "custom_components.circuitsetup_energy_meter_helper.workflow.bind_meter",
-            lambda *args: binding,
+            lambda *args, **kwargs: binding,
         )
         preflight_calls: list[object] = []
 
@@ -3016,6 +3020,10 @@ def test_restart_verifies_only_gain_changes_when_previous_offsets_are_saved(
 
     async def run() -> None:
         workflow, _, sessions = await _native_only_workflow(monkeypatch)
+        async def interrupted(_mac: str) -> StoredInterruptedSession:
+            return StoredInterruptedSession("gain_active", "2026-08-23T14:10:50Z", (1,))
+
+        workflow._store.async_get_interrupted_session = interrupted  # type: ignore[method-assign]
         status = await workflow.async_start_session("meter", calibration_plan="standard")
         await workflow.async_acknowledge_safety(status.session_id, True)
         handle = workflow._sessions[status.session_id]
@@ -3061,7 +3069,9 @@ def test_restart_verifies_only_gain_changes_when_previous_offsets_are_saved(
             assert result.groups[0].phase_gains == gains
             assert result.source_handoff_available
             assert not result.has_offset_calibration
-            assert (await workflow.async_get_session(status.session_id)).state == "verified"
+            final_status = await workflow.async_get_session(status.session_id)
+            assert final_status.state == "verified"
+            assert not final_status.has_pending_calibration
             assert sessions.pending_calibration(handle.mac) is None
 
     asyncio.run(run())
@@ -3098,6 +3108,28 @@ def test_session_requires_post_save_evidence_for_boot_only_flash_source(
             "meter_main1": "configuration",
             "meter_main2": "configuration",
         }
+        await workflow.async_close()
+
+    asyncio.run(run())
+
+
+def test_native_session_after_core_restart_cannot_verify_without_repeating_gains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        workflow, _binding, _sessions = await _native_only_workflow(monkeypatch)
+        async def interrupted(_mac: str) -> StoredInterruptedSession:
+            return StoredInterruptedSession("flash_saved", "2026-08-23T14:10:50Z", (1,))
+
+        workflow._store.async_get_interrupted_session = interrupted  # type: ignore[method-assign]
+        status = await workflow.async_start_session("meter")
+        await workflow.async_acknowledge_safety(status.session_id, True)
+
+        assert status.has_pending_calibration
+        with pytest.raises(RuntimeError, match="Repeat gain calibration"):
+            await workflow.async_complete_calibration_without_changes(status.session_id)
+        with pytest.raises(RuntimeError, match="Repeat gain calibration"):
+            await workflow.async_restart_and_verify(status.session_id)
         await workflow.async_close()
 
     asyncio.run(run())
@@ -3781,6 +3813,25 @@ def test_total_source_request_schema_and_intent_are_strict() -> None:
             _meter_configuration_request(invalid)
 
 
+def test_preview_accepts_one_voltage_reference_per_available_group() -> None:
+    command = f"{DOMAIN}/preview_total_graph"
+    schema = vol.Schema(_schema(command))
+    message = _message(command)
+    message.pop("id")
+    meter = message["configuration"]["meter"]
+    meter["voltage_layout"] = "multi_reference"
+    base = meter["voltage_references"][0]
+    refs = [
+        {**base, "reference_id": f"ref-{i}", "group_keys": [f"{board}_{i%2+1}"]}
+        for i, board in enumerate(["main"] * 2 + [f"addon{j}" for j in range(1, 7) for _ in range(2)])
+    ]
+    meter["voltage_references"] = refs
+    assert len(schema(message)["configuration"]["meter"]["voltage_references"]) == 14
+    refs.append({**base, "reference_id": "extra"})
+    with pytest.raises(vol.Invalid):
+        schema(message)
+
+
 def test_meter_configuration_commands_use_a_strict_full_request_schema() -> None:
     """The public full-configuration request is bounded before it reaches a plan."""
 
@@ -3893,7 +3944,7 @@ def test_meter_configuration_commands_use_a_strict_full_request_schema() -> None
                 "voltage_references": [
                     message["configuration"]["meter"]["voltage_references"][0]
                 ]
-                * 9,
+                * 15,
             },
         ),
     ):
@@ -4248,7 +4299,7 @@ def test_cancel_revokes_session_before_waiting_calibration_can_mutate(
         )
         monkeypatch.setattr(
             "custom_components.circuitsetup_energy_meter_helper.workflow.bind_meter",
-            lambda *args: fake_binding,
+            lambda *args, **kwargs: fake_binding,
         )
 
         async def preflight(*args: Any) -> PreflightResult:
@@ -4404,9 +4455,23 @@ def test_cancel_session_reports_attached_reference_cleanup_failure_after_scrub()
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("command", MUTATION_COMMANDS)
-def test_every_write_command_uses_native_admin_refusal(command: str) -> None:
-    """Removing require_admin from any mutation must expose this refusal test."""
+def test_interrupted_gain_recovery_error_is_actionable_and_redacted() -> None:
+    from custom_components.circuitsetup_energy_meter_helper.calibration_engine import (
+        InterruptedGainRecoveryError,
+    )
+    from custom_components.circuitsetup_energy_meter_helper.websocket_api import (
+        _send_safe_error,
+    )
+
+    connection = FakeConnection()
+    _send_safe_error(connection, 7, InterruptedGainRecoveryError("private"))
+    assert connection.errors[0][1] == "interrupted_gain_recovery"
+    assert "private" not in connection.errors[0][2]
+
+
+@pytest.mark.parametrize("command", ALL_COMMANDS)
+def test_every_panel_command_uses_native_admin_refusal(command: str) -> None:
+    """A non-admin caller cannot access admin-only data or start work."""
 
     async def run() -> None:
         hass = FakeHass()
@@ -4416,6 +4481,7 @@ def test_every_write_command_uses_native_admin_refusal(command: str) -> None:
 
         with pytest.raises(Unauthorized):
             handler(hass, FakeConnection(admin=False), schema(msg) if schema else msg)
+        assert not hass.tasks
 
     asyncio.run(run())
 

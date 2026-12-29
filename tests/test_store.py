@@ -909,6 +909,80 @@ def test_first_verified_configuration_preserves_recovery_only_record(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("path", ("first", "existing", "legacy_handoff", "full_handoff", "stale"))
+def test_calibration_before_configuration_preserves_verified_identity(path: str) -> None:
+    async def run() -> None:
+        store = object.__new__(HelperStore)
+        store._store = _CopyingStorage()
+        store._update_lock = asyncio.Lock()
+        if path == "existing":
+            await store.async_save_meter(_record())
+        calibration = VerifiedCalibrationRecord(
+            MAC, "meter.yaml", CONFIG_HASH, 0, "circuitsetup.6c-energy-meter",
+            "wifi", "standard", 1,
+            (VerifiedGainGroup("meter_main1", ((7305, 27518),) * 3),), "b" * 32,
+        )
+        await store.async_finalize_verified_calibration(calibration)
+        before = (await store.async_load())["meters"][MAC]
+        proposed = replace(_configuration(), config_sha256=PROPOSED_HASH)
+        fingerprint = await store.async_get_meter_record_fingerprint(MAC)
+        if path == "stale":
+            with pytest.raises(ValueError):
+                await store.async_save_verified_meter_configuration(
+                    MAC, CONFIG_HASH, proposed, replace(_record(), config_filename="other.yaml"),
+                    expected_record_fingerprint=fingerprint,
+                )
+            assert (await store.async_load())["meters"][MAC] == before
+            return
+        if path.endswith("handoff"):
+            tid = "c" * 32
+            assert await store.async_claim_verified_calibration(MAC, calibration.verification_id, tid)
+            if path == "legacy_handoff":
+                assert await store.async_save_verified_ct_selections_and_mark_verified_calibration_installed(
+                    MAC, CONFIG_HASH, PROPOSED_HASH, _record(), (), calibration.verification_id, tid
+                )
+            else:
+                assert await store.async_save_verified_meter_configuration_and_mark_verified_calibration_installed(
+                    MAC, CONFIG_HASH, proposed, calibration.verification_id, tid, _record()
+                )
+        else:
+            await store.async_save_verified_meter_configuration(
+                MAC, CONFIG_HASH, proposed, _record(), expected_record_fingerprint=fingerprint,
+            )
+        after = (await store.async_load())["meters"][MAC]
+        assert after["last_verified_calibration_at"] == before["last_verified_calibration_at"]
+        assert after["config_sha256"] == PROPOSED_HASH
+        assert after["verified_calibration"]["source_handoff_firmware_installed"] == path.endswith("handoff")
+        if path != "legacy_handoff":
+            assert await store.async_get_meter_configuration(MAC) == proposed
+
+    asyncio.run(run())
+
+
+def test_interrupted_gain_invalidates_prior_handoff_authority() -> None:
+    async def run() -> None:
+        store = object.__new__(HelperStore)
+        store._store = _CopyingStorage()
+        store._update_lock = asyncio.Lock()
+        calibration = VerifiedCalibrationRecord(
+            MAC, "meter.yaml", CONFIG_HASH, 0, "circuitsetup.6c-energy-meter",
+            "wifi", "standard", 1, (VerifiedGainGroup("meter_main1", ((7305, 27518),) * 3),),
+            "b" * 32,
+        )
+        await store.async_finalize_verified_calibration(calibration)
+        reservation = (MAC, calibration.verification_id, "c" * 32)
+        assert await store.async_claim_verified_calibration(*reservation)
+        marker = StoredInterruptedSession("flash_saved", "2026-08-23T00:00:00Z", (1,), None)
+        await store.async_save_interrupted_session(MAC, marker)
+        assert not await store.async_revalidate_verified_calibration(*reservation)
+        assert await store.async_release_verified_calibration(*reservation)
+        assert not await store.async_claim_verified_calibration(*reservation)
+        await store.async_finalize_verified_calibration(replace(calibration, verification_id="d" * 32))
+        assert await store.async_claim_verified_calibration(MAC, "d" * 32, "e" * 32)
+
+    asyncio.run(run())
+
+
 def test_recovery_only_record_changed_after_preview_cannot_be_initialized() -> None:
     async def run() -> None:
         store = object.__new__(HelperStore)
@@ -1026,6 +1100,43 @@ def test_stored_meter_configuration_rejects_custom_selection_raw_gain_mismatch()
             configuration.status_fields,
             selections,
         )
+
+
+@pytest.mark.parametrize(("gain", "multiplier", "register"), ((20000, 2, 10000), (20001, 4, 5000), (65535, 8, 8192)))
+def test_scaled_custom_gain_round_trips(gain: int, multiplier: int, register: int) -> None:
+    config = _configuration()
+    channels = (replace(config.channels[0], model_id="custom", custom_gain_ct=gain,
+                        custom_label="Feed", reporting_multiplier=multiplier), *config.channels[1:])
+    selections = tuple(
+        StoredCTSelection(ct.channel, ct.model_id, ct.custom_label,
+                          register if ct.channel == 1 else 27518, ct.reporting_multiplier, CONFIG_HASH)
+        for ct in channels
+    )
+    stored = replace(config, channels=channels, ct_selections=selections)
+    raw = _serialize_meter_configuration(stored, _meter_topology())
+    assert _deserialize_meter_configuration_payload(raw, _meter_topology()) == stored
+    with pytest.raises(ValueError, match="ct_selections"):
+        replace(stored, ct_selections=(replace(selections[0], raw_gain_ct=gain), *selections[1:]))
+
+
+@pytest.mark.parametrize("count", (8, 9, 14))
+def test_one_voltage_reference_per_group_round_trips(count: int) -> None:
+    from tests.test_meter_configuration import request, topology
+
+    config = request(addons=6)
+    base = config.meter.voltage_references[0]
+    refs = tuple(
+        replace(base, reference_id=f"ref-{i}", group_keys=base.group_keys[i::count])
+        for i in range(count)
+    )
+    stored = StoredMeterConfiguration(
+        CONFIG_HASH, replace(config.meter, voltage_layout=VoltageLayout.MULTI_REFERENCE, voltage_references=refs),
+        tuple(replace(channel, voltage_reference_id=f"ref-{(channel.channel-1)//3 % count}")
+              for channel in config.channels),
+        config.default_totals, (), (), config.power_quality, config.status_fields,
+    )
+    serialized = _serialize_meter_configuration(stored, topology(6))
+    assert _deserialize_meter_configuration_payload(serialized, topology(6)) == stored
 
 
 def test_stored_ct_selection_has_only_safe_metadata() -> None:

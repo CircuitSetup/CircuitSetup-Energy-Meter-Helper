@@ -24,12 +24,14 @@ export function currentStep(
   busy = false,
   calibrationAvailable = true,
   visual?: CalibrationVisualContext,
+  disabledChannels?: ReadonlySet<number>,
 ): TemplateResult {
   const ctCount = topology?.ct_count ?? inventory?.channels.length ?? 6;
   const board = Math.floor((channel - 1) / 6);
   const group = Math.floor((channel - 1) / 3);
   const first = group * 3 + 1;
-  const channels = Array.from({ length: 3 }, (_, index) => first + index).filter((value) => value <= ctCount);
+  const channels = Array.from({ length: 3 }, (_, index) => first + index)
+    .filter((value) => value <= ctCount && !disabledChannels?.has(value));
   const recovery = session?.gain_recovery?.target === "current" ? session.gain_recovery : null;
   const recoveryChannels = recovery?.results[0]?.changed_channels;
   const selected = channels.filter((value) => (!recoveryChannels || recoveryChannels.includes(value)) && (references.get(value) ?? 0) > 0);
@@ -54,6 +56,7 @@ export function currentStep(
           ?disabled=${busy || recovery} aria-pressed=${value === first} @click=${() => select(value)}>Group ${board * 2 + offset + 1}</button>`; })}
       </div>
       <h2>Calibrate CT${first}–CT${first + 2}</h2>
+      ${channels.length ? "" : html`<p>No enabled CTs in this group. Choose another group to calibrate.</p>`}
       <p>Leave blank to keep existing gains. Select references only for channels to calibrate.</p>
       ${visualCalibration(visual)}
       ${calibrationSourceEvidence(session, sourceIds, "Current", completedInstanceIds)}
