@@ -301,7 +301,8 @@ def create_app(port: int, frontend_port: int) -> web.Application:
                 value.stock_api.fail_second = frame["fail_second"] is True
             return web.json_response({"ok": True})
         try:
-            return web.json_response(sanitize_payload(await value.call(frame), allow_transaction_change_keys=True, allow_nested_transaction=True))
+            return web.json_response(sanitize_payload(await value.call(frame), allow_transaction_change_keys=True,
+                allow_nested_transaction=True, allow_total_graph=frame["type"].endswith("/preview_total_graph")))
         except (ValueError, KeyError, vol.Invalid) as error:
             return web.json_response({"error": str(error)}, status=400)
 
@@ -316,7 +317,8 @@ def create_app(port: int, frontend_port: int) -> web.Application:
                 await socket.send_json({"type": "auth_ok"})
                 continue
             try:
-                result = sanitize_payload(await value.call(frame), allow_transaction_change_keys=True, allow_nested_transaction=True)
+                result = sanitize_payload(await value.call(frame), allow_transaction_change_keys=True,
+                    allow_nested_transaction=True, allow_total_graph=frame["type"].endswith("/preview_total_graph"))
                 await socket.send_json({"id": frame["id"], "type": "result", "success": True, "result": result})
             except (ValueError, KeyError, RuntimeError, vol.Invalid) as error:
                 await socket.send_json({"id": frame["id"], "type": "result", "success": False,

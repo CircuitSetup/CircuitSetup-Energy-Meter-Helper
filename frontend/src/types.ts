@@ -412,7 +412,7 @@ export interface CtChange {
 
 export interface LabelUpdateResult {
   mode: "home_assistant_labels";
-  results: Array<{ channel: number; state: "updated" | "unchanged" }>;
+  results: Array<{ channel: number; state: "updated" | "unchanged" | "failed" }>;
 }
 
 export type TransactionState =

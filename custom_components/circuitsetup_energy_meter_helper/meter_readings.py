@@ -61,6 +61,8 @@ def readings_snapshot(
     )
     if binding is not None:
         for channel in binding.channels:
+            if channel.current_sensor is None:
+                continue
             # A name-based binding can point at another CT after a Builder
             # rename. Keep the channel visible, but suppress conflicting data.
             current = channel.current_sensor.descriptor

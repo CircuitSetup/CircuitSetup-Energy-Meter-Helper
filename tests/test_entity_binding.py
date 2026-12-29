@@ -214,13 +214,19 @@ def synthetic_entities(
 
 
 @pytest.mark.parametrize("addon_count", (0, 1))
+@pytest.mark.parametrize("generated_sensor_ids", (False, True))
 def test_native_binding_uses_exact_official_runtime_entity_contract(
-    addon_count: int,
+    addon_count: int, generated_sensor_ids: bool,
 ) -> None:
     expected_topology = topology(addon_count)
+    entities = synthetic_entities(addon_count, native=True)
+    if generated_sensor_ids:
+        for entity in entities:
+            if isinstance(entity, SensorInfo):
+                entity.object_id = _esphome_object_id(entity.name)
 
     binding = bind_native_meter(
-        EntityCatalog(synthetic_entities(addon_count, native=True), 3),
+        EntityCatalog(entities, 3),
         expected_topology,
     )
 
@@ -308,6 +314,41 @@ def test_binds_complete_unique_topology_for_every_supported_scale(
     assert binding.connection_generation == addon_count + 1
     assert binding.offset_capability.status is OffsetControlStatus.UNAVAILABLE
     assert binding.offset_capability.controls == ()
+
+
+def test_custom_names_without_a_physical_id_require_verified_channel_names() -> None:
+    entities = synthetic_entities(0, prefix="Circuit ", native=True)
+    for entity in entities:
+        if entity.name.endswith(" Amps"):
+            entity.object_id = _esphome_object_id(entity.name)
+    names = substitutions(0, "Circuit ", native=True)
+    meter = bind_meter(EntityCatalog(entities, 1), topology(0), names)
+    channel = meter.channels[0]
+    assert not channel.has_confirmed_identity()
+    assert not replace(channel, verified_name="Circuit 2").has_confirmed_identity()
+    verified = bind_meter(EntityCatalog(entities, 1), topology(0), names, verified_names={1: "Circuit 1"})
+    assert verified.channels[0].has_confirmed_identity()
+    assert verified.rebind(EntityCatalog(entities, 2), names).channels[0].has_confirmed_identity()
+
+
+def test_disabled_current_sensor_keeps_phase_index_across_rebind() -> None:
+    entities = [
+        entity for entity in synthetic_entities(0) if entity.name != "CT2 Amps"
+    ]
+    with pytest.raises(EntityBindingMissing, match="ct2.current_sensor"):
+        bind_meter(EntityCatalog(entities, 1), topology(0), substitutions(0))
+    meter = bind_meter(
+        EntityCatalog(entities, 1),
+        topology(0),
+        substitutions(0),
+        enabled_channels={1, 3, 4, 5, 6},
+    )
+    rebound = meter.rebind(EntityCatalog(entities, 2), substitutions(0))
+    for binding in (meter, rebound):
+        assert binding.channels[1].current_sensor is None
+        assert binding.groups[0].current_sensors[1] is None
+        assert binding.groups[0].current_sensors[2].descriptor.name == "CT3 Amps"
+        assert binding.groups[0].current_references[1].role == "ct2.reference_current"
 
 
 def test_binds_offset_controls_for_every_calibration_group() -> None:

@@ -17,6 +17,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from .config_document import ESPHomeConfigDocument
+from .const import METER_UPDATE_INTERVALS
 from .device_builder import ESPHomeConfigSnapshot
 from .entity_binding import (
     BoundEntity,
@@ -25,6 +26,7 @@ from .entity_binding import (
     MeterBinding,
     OffsetControlBinding,
     OffsetRunControlBinding,
+    has_conflicting_channel_identity,
 )
 from .entity_catalog import EntityCatalog, EntityCatalogError
 from .esphome_api import ESPHomeSessionDisconnectedError
@@ -80,7 +82,6 @@ from .topology import (
 )
 
 DEFAULT_EVIDENCE_TIMEOUT = 35.0
-_SUPPORTED_UPDATE_INTERVALS = frozenset((1, 2, 5, 10, 30, 60))
 _NATIVE_REVIEW_STALE_ERROR = "native offset review is stale; review readiness again"
 
 type MarkerWriter = Callable[[str, StoredInterruptedSession | None], Awaitable[None]]
@@ -113,6 +114,10 @@ class OffsetCalibrationState(StrEnum):
 
 class CalibrationError(RuntimeError):
     """A calibration cannot be accepted safely."""
+
+
+class InterruptedGainRecoveryError(CalibrationError):
+    """A durable interrupted gain write still needs new hardware evidence."""
 
 
 class CalibrationStabilityError(CalibrationError):
@@ -153,7 +158,7 @@ class CalibrationTimingPolicy:
     def __post_init__(self) -> None:
         if (
             type(self.update_interval_s) is not int
-            or self.update_interval_s not in _SUPPORTED_UPDATE_INTERVALS
+            or self.update_interval_s not in METER_UPDATE_INTERVALS
             or type(self.sample_count) is not int
             or self.sample_count < 1
         ):
@@ -1139,45 +1144,18 @@ class CalibrationEngine:
         clear: bool,
         timing_policy: CalibrationTimingPolicy | None,
     ) -> OffsetClearEvidence | OffsetRunEvidence | PowerOffsetRunEvidence:
-        """Accumulate a bounded continuous ring window; parse only at its end."""
+        """Collect a bounded action window and parse only at its end."""
         sequence = self._next_sequence(mac)
-        previous = tuple(session.log_lines)
         dispatched_after = monotonic()
-        captured: list[CalibrationLogLine] = []
-        size = 0
         _require_connected_generation(session, generation)
-        await session.async_press_button(
-            button.descriptor.key, device_id=button.descriptor.device_id
+        captured = await session.async_capture_calibration_action(
+            button.descriptor.key,
+            device_id=button.descriptor.device_id,
+            connection_generation=generation,
+            operation_sequence=sequence,
+            timeout=self._evidence_timeout_for(timing_policy),
         )
-        deadline = monotonic() + self._evidence_timeout_for(timing_policy)
-        while True:
-            _require_connected_generation(session, generation)
-            current = tuple(session.log_lines)
-            if current[: len(previous)] == previous:
-                additions = current[len(previous) :]
-            else:
-                overlaps = [
-                    count
-                    for count in range(1, min(len(previous), len(current)) + 1)
-                    if previous[-count:] == current[:count]
-                ]
-                if len(overlaps) != 1:
-                    raise CalibrationInvariantError("offset log continuity was lost")
-                additions = current[overlaps[0] :]
-            for line in additions:
-                size += len(line.encode())
-                if len(captured) >= 4096 or size > 512 * 1024:
-                    raise CalibrationInvariantError(
-                        "offset observation window overflowed"
-                    )
-                captured.append(
-                    CalibrationLogLine(generation, sequence, monotonic(), line)
-                )
-            previous = current
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(0.005, remaining))
+        _require_connected_generation(session, generation)
         if clear:
             return parse_offset_clear(
                 captured,
@@ -1270,7 +1248,7 @@ class CalibrationEngine:
             )
             self._validate_binding_generation(session, binding)
             origin = await self._calibration_origin(lease, session, binding)
-            marker = self._marker(changed_channels)
+            marker = self._marker(changed_channels, gain=True)
             await self._persist_interrupted(mac, marker)
             for (group_key, _reference, _iteration), attempt in zip(
                 references, attempts, strict=True
@@ -1428,12 +1406,16 @@ class CalibrationEngine:
             mac = lease.mac
             await self._windows(
                 session,
-                tuple(group.current_sensors[index] for index in phase_indices),
+                tuple(
+                    sensor
+                    for index in phase_indices
+                    if (sensor := group.current_sensors[index]) is not None
+                ),
                 timing_policy,
             )
             self._validate_binding_generation(session, binding)
             origin = await self._calibration_origin(lease, session, binding)
-            marker = self._marker(channels)
+            marker = self._marker(channels, gain=True)
             await self._persist_interrupted(mac, marker)
             self.sessions.record_calibration_iteration(mac, operation, attempt)
             zeroer = _BoundZeroer(self, binding, dict(substitutions or {}))
@@ -1588,6 +1570,7 @@ class CalibrationEngine:
             )
             for group in groups
         )
+        button_names = frozenset(group.run_gain.descriptor.name for group in groups)
         waiters = tuple(
             self._gain_waiter(
                 session,
@@ -1595,6 +1578,7 @@ class CalibrationEngine:
                 sequence=sequence,
                 instance_id=instance_id,
                 button_name=group.run_gain.descriptor.name,
+                sibling_button_names=button_names - {group.run_gain.descriptor.name},
                 dispatched_after=dispatched_after,
                 timeout=self._evidence_timeout_for(timing_policy),
             )
@@ -1835,6 +1819,7 @@ class CalibrationEngine:
         button_name: str,
         dispatched_after: float,
         timeout: float | None = None,
+        sibling_button_names: frozenset[str] = frozenset(),
     ) -> Awaitable[GainRunEvidence]:
         expect = getattr(session, "expect_gain_run", None)
         if expect is not None:
@@ -1845,6 +1830,7 @@ class CalibrationEngine:
                 button_name=button_name,
                 dispatched_after=dispatched_after,
                 timeout=self._evidence_timeout if timeout is None else timeout,
+                sibling_button_names=sibling_button_names,
             )
 
             async def wait_for_evidence() -> GainRunEvidence:
@@ -1876,6 +1862,7 @@ class CalibrationEngine:
                 button_name,
                 dispatched_after,
                 timeout,
+                sibling_button_names,
             )
         )
 
@@ -1889,6 +1876,7 @@ class CalibrationEngine:
         button_name: str,
         dispatched_after: float,
         timeout: float | None = None,
+        sibling_button_names: frozenset[str] = frozenset(),
     ) -> GainRunEvidence:
         deadline = monotonic() + (
             self._evidence_timeout if timeout is None else timeout
@@ -1918,6 +1906,7 @@ class CalibrationEngine:
                 target_instance_id=instance_id,
                 button_name=button_name,
                 dispatched_after=dispatched_after,
+                sibling_button_names=sibling_button_names,
             )
 
         while True:
@@ -2057,6 +2046,8 @@ class CalibrationEngine:
     @staticmethod
     async def _set_number(session: Any, entity: BoundEntity, value: float) -> None:
         descriptor = entity.descriptor
+        if has_conflicting_channel_identity(entity):
+            raise CalibrationInvariantError("installed CT identity disagrees with the calibration channel")
         step = float(descriptor.info.step)
         await session.async_set_number(
             descriptor.key,
@@ -2144,6 +2135,8 @@ class CalibrationEngine:
     def _validate_binding_generation(session: Any, binding: MeterBinding) -> None:
         if int(session.connection_generation) != binding.connection_generation:
             raise CalibrationError("entity binding is stale after reconnect")
+        if any(not channel.has_confirmed_identity() for channel in binding.channels):
+            raise CalibrationInvariantError("installed CT identity disagrees with the calibration channel")
 
     @staticmethod
     def _rebind_after_reconnect(
@@ -2183,13 +2176,17 @@ class CalibrationEngine:
         for group in binding.groups:
             for index, reference in enumerate(group.current_references):
                 if reference.role == role:
+                    if group.current_sensors[index] is None:
+                        raise ValueError(f"CT{channel} is disabled")
                     return group, index
         raise ValueError(f"CT{channel} is not bound")
 
     @staticmethod
-    def _marker(channels: tuple[int, ...]) -> StoredInterruptedSession:
+    def _marker(
+        channels: tuple[int, ...], *, gain: bool = False
+    ) -> StoredInterruptedSession:
         return StoredInterruptedSession(
-            "active",
+            "gain_active" if gain else "active",
             datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             channels,
         )

@@ -50,6 +50,7 @@ from .calibration_engine import (
     CalibrationResult,
     CalibrationState,
     CalibrationTimingPolicy,
+    InterruptedGainRecoveryError,
     OffsetCalibrationResult,
     OffsetCalibrationState,
 )
@@ -69,7 +70,12 @@ from .config_transaction import (
     ReconnectEvidence,
     TransactionEvidenceCode,
 )
-from .const import CONF_INSPECTION_ADMISSION, DOMAIN, ESPHOME_DEVICE_BUILDERS
+from .const import (
+    CONF_INSPECTION_ADMISSION,
+    DOMAIN,
+    ESPHOME_DEVICE_BUILDERS,
+    METER_UPDATE_INTERVALS,
+)
 from .ct_catalog import REPORTING_MULTIPLIERS, CTPresetCatalog
 from .ct_inventory import CTInventory
 from .device_builder import (
@@ -101,7 +107,12 @@ from .meter_inventory import (
     _source_aware_automatic_candidates,
     suppress_duplicate_automatic_totals,
 )
-from .models import MeterTopology, StoredCTSelection, canonical_mac
+from .models import (
+    MeterTopology,
+    StoredCTSelection,
+    StoredInterruptedSession,
+    canonical_mac,
+)
 from .offset_readiness import (
     OffsetReadinessResult,
     OffsetReadinessStage,
@@ -399,7 +410,9 @@ class _PlanHandle:
         """Corroborate configured names when the meter exposes calibration controls."""
         try:
             return bind_meter(catalog, self.topology,
-                {key: scalar.value for key, scalar in document.substitutions.items()})
+                {key: scalar.value for key, scalar in document.substitutions.items()},
+                enabled_channels={item.channel for item in self.inventory.configuration.channels if item.enabled},
+            )
         except ValueError:
             # Only independently identified channels are eligible without a binding.
             return None
@@ -489,6 +502,7 @@ class _SessionHandle:
     offset_preparation_id: str | None = None
     offset_finalization_id: str | None = None
     gain_recovery: GainRecovery | None = None
+    interrupted_gain_groups: frozenset[str] = frozenset()
 
     def status(self) -> SessionStatus:
         capability = getattr(self.binding, "offset_capability", None)
@@ -532,7 +546,7 @@ class _SessionHandle:
                 "references": sum(len(group.references) for group in self.binding.groups),
                 "buttons": sum(len(group.buttons) for group in self.binding.groups),
                 "voltage_sensors": sum(len(group.voltage_sensors) for group in self.binding.groups),
-                "current_sensors": sum(len(group.current_sensors) for group in self.binding.groups),
+                "current_sensors": sum(item.current_sensor is not None for item in self.binding.channels),
             },
             dict(self.calibration_sources),
             {
@@ -748,7 +762,7 @@ class EntryWorkflow:
         self._closed = False
         self._calibration = CalibrationEngine(
             sessions,
-            store.async_save_interrupted_session,
+            self._async_persist_calibration_marker,
             persist_verified=store.async_finalize_verified_calibration,
             calibration_snapshot_reader=(
                 self._async_optional_calibration_snapshot if device_builder is not None else None
@@ -762,6 +776,24 @@ class EntryWorkflow:
                 else None
             ),
         )
+
+    async def _async_persist_calibration_marker(
+        self, mac: str, marker: StoredInterruptedSession | None
+    ) -> None:
+        previous = await self._store.async_get_interrupted_session(mac)
+        if previous is not None and previous.state in {"gain_active", "flash_saved"}:
+            if marker is None or marker.state not in {"gain_active", "flash_saved"}:
+                return
+            marker = replace(
+                marker,
+                changed_channels=tuple(sorted(set(previous.changed_channels) | set(marker.changed_channels))),
+            )
+        await self._store.async_save_interrupted_session(mac, marker)
+        if marker is not None and marker.state in {"gain_active", "flash_saved"}:
+            groups = frozenset(_instance_id_for_channel(channel) for channel in marker.changed_channels)
+            for handle in self._sessions.values():
+                if handle.mac == mac:
+                    handle.interrupted_gain_groups = groups
 
     async def async_get_topology(
         self, device_id: str
@@ -1145,6 +1177,18 @@ class EntryWorkflow:
     ) -> dict[str, Any]:
         """Validate a draft without source rendering, transactions, or saved choices."""
         plan = self._plan(plan_id, device_id, source_sha256)
+        # Expiry can scrub the live handle while the executor is parsing the source.
+        snapshot = replace(plan, issued_total_candidate_ids=plan.issued_total_candidate_ids.copy())
+        result = await self._hass.async_add_executor_job(self._preview_total_graph, snapshot, requested)
+        if self._plan(plan_id, device_id, source_sha256) is not plan:
+            raise WorkflowHandleError("plan is stale")
+        plan.issued_total_candidate_ids.update(snapshot.issued_total_candidate_ids)
+        return result
+
+    @staticmethod
+    def _preview_total_graph(
+        plan: _PlanHandle, requested: MeterConfigurationRequest,
+    ) -> dict[str, Any]:
         document = ESPHomeConfigDocument.parse(plan.snapshot.content)
         requested, visible = _existing_circuit_suggestions(
             requested, plan.existing_circuit_channels, plan.inventory.configuration.automatic_totals,
@@ -1172,13 +1216,13 @@ class EntryWorkflow:
         )
         graph = plan_total_graph(current, plan.topology)
         impact = estimate_configuration_impact(current, plan.topology,
-            document=ESPHomeConfigDocument.parse(plan.snapshot.content), previous=plan.inventory.configuration,
+            document=document, previous=plan.inventory.configuration,
             native_visibility_resolved=plan.inventory.native_visibility_resolved)
         # IDs are bounded by four roles times all distinct topology CT pairs.
         plan.issued_total_candidate_ids.update(candidate.candidate_id for candidate in candidates)
         candidates = tuple(item for item in candidates if item in visible)
         return {
-            "plan_id": plan_id, "source_sha256": source_sha256,
+            "plan_id": plan.plan_id, "source_sha256": plan.snapshot.sha256,
             "automatic_candidates": candidates,
             "automatic_totals": resolve_automatic_totals(candidates, current.automatic_totals),
             "stale_automatic_total_settings": stale,
@@ -1414,7 +1458,13 @@ class EntryWorkflow:
                 pass
         return readings_snapshot(
             device_id, api, channels, binding, now=monotonic(),
-            update_interval_s=plan.inventory.configuration.meter.update_interval_s if plan is not None else 5,
+            update_interval_s=(
+                handle.timing_policy.update_interval_s
+                if handle is not None and handle.meter_configuration is not None
+                else plan.inventory.configuration.meter.update_interval_s
+                if plan is not None
+                else getattr(api, "meter_update_interval_s", None) or METER_UPDATE_INTERVALS[-1]
+            ),
         )
 
     def subscribe_meter_readings(self, device_id: str, callback: Callable[[Any], None]) -> Callable[[], None]:
@@ -1544,12 +1594,17 @@ class EntryWorkflow:
             self._label_previews.clear()
             return {"mode": "home_assistant_labels", "results": grouped_results,
                 "partial_failure": any(item["state"] == "failed" for item in grouped_results)}
+        from .ha_labels import proven_sensors
+
         plan = self._plan(plan_id, device_id, source_sha256)
         api = self._require_api()
+        if getattr(api, "esphome_entry_id", device_id) != device_id:
+            raise WorkflowHandleError("native API device identity changed")
         await api.async_connect()
         document = ESPHomeConfigDocument.parse(plan.snapshot.content)
-        binding = bind_meter(EntityCatalog(api.entities, api.connection_generation), plan.topology,
-            {key: scalar.value for key, scalar in document.substitutions.items()})
+        binding = plan.display_binding(EntityCatalog(api.entities, api.connection_generation), document)
+        sensors = proven_sensors(api.entities, api.connection_generation,
+                                 plan.inventory.ct_inventory.channels, binding)
         requested: dict[int, str] = {}
         for change in changes:
             channel, name = change.get("channel"), change.get("name")
@@ -1557,10 +1612,7 @@ class EntryWorkflow:
             if type(channel) is not int or not label or len(label) > 64 or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in label) or channel in requested:
                 raise WorkflowHandleError("label changes are malformed")
             requested[channel] = label
-        channels = {item.channel: item for item in binding.channels}
-        if not requested.keys() <= channels.keys() or not requested.keys() <= {
-            item.channel for item in plan.inventory.ct_inventory.channels
-        }:
+        if not requested.keys() <= sensors.keys():
             raise WorkflowHandleError("channel is not owned by this inventory")
         registry = er.async_get(self._hass)
         targets: list[tuple[int, str, str, Any]] = []
@@ -1568,7 +1620,7 @@ class EntryWorkflow:
             raise WorkflowHandleError("label conflicts with another meter entity")
         registry_entries = tuple(registry.entities.values())
         for channel, label in requested.items():
-            descriptor = channels[channel].current_sensor.descriptor
+            descriptor = sensors[channel]["amps"]
             unique_id = build_device_unique_id(plan.mac, descriptor.info)
             entity_id = registry.async_get_entity_id("sensor", "esphome", unique_id)
             if entity_id is None:
@@ -1576,10 +1628,12 @@ class EntryWorkflow:
             entry = registry.async_get(entity_id)
             if entry is None or getattr(entry, "config_entry_id", None) != device_id:
                 raise WorkflowHandleError("bound entity is not owned by this device")
+            if entry.name is not None and entry.name != label:
+                raise WorkflowHandleError("replacing a custom name requires a reviewed label preview")
             if any(
                 item.entity_id != entity_id
                 and getattr(item, "config_entry_id", None) == device_id
-                and getattr(item, "name", None) == label
+                and (getattr(item, "name", None) or getattr(item, "original_name", None)) == label
                 for item in registry_entries
             ):
                 raise WorkflowHandleError("label conflicts with another meter entity")
@@ -1588,7 +1642,11 @@ class EntryWorkflow:
         for channel, label, entity_id, entry in targets:
             previous = getattr(entry, "name", None)
             if previous != label:
-                registry.async_update_entity(entity_id, name=label)
+                try:
+                    registry.async_update_entity(entity_id, name=label)
+                except (ValueError, KeyError, OSError, HomeAssistantError):
+                    results.append({"channel": channel, "state": "failed"})
+                    continue
             results.append({"channel": channel, "state": "unchanged" if previous == label else "updated"})
         return {"mode": "home_assistant_labels", "results": results}
 
@@ -1603,6 +1661,8 @@ class EntryWorkflow:
         configuration: str | None = None
         snapshot: ESPHomeConfigSnapshot | None = None
         substitutions: dict[str, str] = {}
+        mac = self._mac(device_id)
+        stored_read = await self._store.async_get_meter_configuration_read(mac)
         try:
             snapshot = await self._async_snapshot(device)
         except WorkflowCapabilityUnavailable:
@@ -1625,9 +1685,15 @@ class EntryWorkflow:
                 EntityCatalog(api.entities, api.connection_generation),
                 topology,
                 substitutions,
+                enabled_channels=_configured_enabled_channels(document, topology),
+                verified_names={
+                    channel.channel: channel.name for channel in stored_read.configuration.channels
+                } if (
+                    stored_read.configuration is not None
+                    and not stored_read.stale
+                    and stored_read.configuration.config_sha256 == snapshot.sha256
+                ) else None,
             )
-        mac = self._mac(device_id)
-        stored_read = await self._store.async_get_meter_configuration_read(mac)
         session_id = uuid4().hex
         meter_configuration: MeterConfigurationRequest | None = None
         if snapshot is not None:
@@ -1664,6 +1730,7 @@ class EntryWorkflow:
                 else None
             )
             preflight = await async_preflight(api, binding, asyncio.Lock())
+            marker = await self._store.async_get_interrupted_session(mac)
         finally:
             lease.release()
         instance_ids = {
@@ -1675,7 +1742,6 @@ class EntryWorkflow:
             if source_reader is not None
             else {instance_id: "unknown" for instance_id in instance_ids}
         )
-        marker = await self._store.async_get_interrupted_session(mac)
         verified = await self._store.async_get_verified_calibration(mac)
         saved_flash_ids = (
             {_instance_id_for_channel(channel) for channel in marker.changed_channels}
@@ -1734,12 +1800,20 @@ class EntryWorkflow:
                 (
                     meter_configuration.meter.update_interval_s
                     if meter_configuration is not None
-                    else 5
+                    else next(
+                        (seconds for seconds in METER_UPDATE_INTERVALS
+                         if seconds >= (getattr(api, "meter_update_interval_s", None) or METER_UPDATE_INTERVALS[-1])),
+                        METER_UPDATE_INTERVALS[-1],
+                    )
                 ),
                 3,
             ),
             offset_skipped=calibration_plan == "standard",
             calibration_plan=calibration_plan,
+            interrupted_gain_groups=frozenset(
+                _instance_id_for_channel(channel)
+                for channel in marker.changed_channels
+            ) if marker is not None and marker.state in {"gain_active", "flash_saved"} else frozenset(),
         )
         self._restore_offset_progress(handle, recovery_record)
         with self._guard(mac):
@@ -1792,10 +1866,10 @@ class EntryWorkflow:
                     raise WorkflowHandleError("unknown current target") from None
                 if not 1 <= channel <= handle.topology.ct_count:
                     raise WorkflowHandleError("unknown current target")
-                try:
-                    entities = (handle.binding.channels[channel - 1].current_sensor,)
-                except IndexError:
-                    raise WorkflowHandleError("unknown current target") from None
+                sensor = handle.binding.channels[channel - 1].current_sensor
+                if sensor is None:
+                    raise WorkflowHandleError("current target is disabled")
+                entities = (sensor,)
             boundary = monotonic()
             windows = tuple(
                 await asyncio.gather(
@@ -2420,6 +2494,7 @@ class EntryWorkflow:
         """Review captured stock candidates through the normal configuration owner."""
         handle, revision = self._claim_ready_session(session_id, allow_verified=True)
         try:
+            self._require_interrupted_gain_evidence(handle)
             if handle.gain_recovery is not None:
                 raise WorkflowHandleError("resolve the current gain calibration recovery first")
             if self.transactions is None:
@@ -3063,6 +3138,7 @@ class EntryWorkflow:
         """Independently verify gains without completing pending stock offsets."""
         handle, revision = self._claim_ready_session(session_id)
         try:
+            self._require_interrupted_gain_evidence(handle)
             if handle.gain_recovery is not None:
                 raise WorkflowHandleError("resolve the current gain calibration recovery first")
             if not handle.stock_offset_pending:
@@ -3076,6 +3152,7 @@ class EntryWorkflow:
             )
             self._assert_claim(handle, revision)
             handle.binding = result.binding
+            handle.interrupted_gain_groups = frozenset()
             handle.state = "gains_verified_offsets_pending"
             self._refresh(handle)
             self._publish(handle)
@@ -3086,6 +3163,7 @@ class EntryWorkflow:
     async def async_restart_and_verify(self, session_id: str) -> Any:
         handle, revision = self._claim_ready_session(session_id)
         try:
+            self._require_interrupted_gain_evidence(handle)
             if handle.gain_recovery is not None:
                 raise WorkflowHandleError("resolve the current gain calibration recovery first")
             self._assert_claim(handle, revision)
@@ -3100,6 +3178,7 @@ class EntryWorkflow:
             )
             self._assert_claim(handle, revision)
             handle.binding = result.binding
+            handle.interrupted_gain_groups = frozenset()
             handle.state = "verified"
             self._refresh(handle)
             self._publish(handle)
@@ -3111,6 +3190,7 @@ class EntryWorkflow:
         self, session_id: str
     ) -> SessionStatus:
         handle = self._session(session_id)
+        self._require_interrupted_gain_evidence(handle)
         if handle.gain_recovery is not None:
             raise WorkflowHandleError("resolve the current gain calibration recovery first")
         if handle.stock_offset_pending:
@@ -3132,6 +3212,16 @@ class EntryWorkflow:
             return self._publish(handle)
         finally:
             self._release_claim(handle, revision)
+
+    def _require_interrupted_gain_evidence(self, handle: _SessionHandle) -> None:
+        if not handle.interrupted_gain_groups:
+            return
+        pending = self._sessions_owner.pending_calibration(handle.mac)
+        groups = pending.expected_phase_gains.keys() if pending is not None else ()
+        if not handle.interrupted_gain_groups.issubset(groups):
+            raise InterruptedGainRecoveryError(
+                "Repeat gain calibration on the affected meter groups before finishing."
+            )
 
     async def async_preview_calibrated_gains(
         self,
@@ -3405,12 +3495,14 @@ class EntryWorkflow:
             current_sensors = {
                 channel.channel: channel.current_sensor.descriptor
                 for channel in binding.channels
+                if channel.current_sensor is not None
             }
         elif self._builder is None:
             binding = bind_native_meter(catalog, topology)
             current_sensors = {
                 channel.channel: channel.current_sensor.descriptor
                 for channel in binding.channels
+                if channel.current_sensor is not None
             }
         else:
             if document is None:
@@ -4053,7 +4145,16 @@ class EntryWorkflow:
         self._sessions.pop(handle.session_id, None)
         self._subscribers.pop(handle.session_id, None)
         task = handle.active_task
-        self._start_session_cleanup(handle, task)
+        cleanup = self._start_session_cleanup(handle, task)
+        session_id = handle.session_id
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if self._session_cleanup_tasks.get(session_id) is done:
+                self._session_cleanup_tasks.pop(session_id)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                _LOGGER.error("Expired calibration cleanup failed", exc_info=error)
+
+        cleanup.add_done_callback(finished)
 
     def _start_session_cleanup(
         self,
@@ -4162,13 +4263,17 @@ class EntryWorkflow:
             status,
             has_pending_calibration=self._has_pending_calibration(handle.mac),
             has_pending_gain_calibration=bool(
-                (pending := self._sessions_owner.pending_calibration(handle.mac))
+                handle.interrupted_gain_groups
+                or (pending := self._sessions_owner.pending_calibration(handle.mac))
                 and pending.gain_groups
             ),
         )
 
     def _has_pending_calibration(self, mac: str) -> bool:
-        if any(handle.mac == mac and handle.stock_offset_pending for handle in self._sessions.values()):
+        if any(
+            handle.mac == mac and (handle.stock_offset_pending or handle.interrupted_gain_groups)
+            for handle in self._sessions.values()
+        ):
             return True
         pending = self._sessions_owner.pending_calibration(mac)
         return bool(

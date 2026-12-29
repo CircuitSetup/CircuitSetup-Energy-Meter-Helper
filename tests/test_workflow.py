@@ -184,7 +184,10 @@ async def _persisted_totals_workflow(
         reconnect_backoff_initial=0.001,
     )
     workflow = object.__new__(EntryWorkflow)
-    workflow._hass = SimpleNamespace(config_entries=SimpleNamespace(async_entries=lambda _domain: []))
+    workflow._hass = SimpleNamespace(
+        config_entries=SimpleNamespace(async_entries=lambda _domain: []),
+        async_add_executor_job=asyncio.to_thread,
+    )
     plan = _PlanHandle(
         "plan", "meter", MAC, inventory.topology, snapshot, inventory, 100
     )
@@ -1019,7 +1022,10 @@ def _total_preview_workflow() -> tuple[EntryWorkflow, Any]:
     snapshot = ESPHomeConfigSnapshot("meter.yaml", _document(contract=True), inventory.source_sha256)
     plan = _PlanHandle("plan", "meter", MAC, inventory.topology, snapshot, inventory, 100)
     workflow = object.__new__(EntryWorkflow)
-    workflow._hass = SimpleNamespace(config_entries=SimpleNamespace(async_entries=lambda _domain: []))
+    workflow._hass = SimpleNamespace(
+        config_entries=SimpleNamespace(async_entries=lambda _domain: []),
+        async_add_executor_job=asyncio.to_thread,
+    )
     workflow._plans = {"plan": plan}
     workflow._clock = lambda: 0
     workflow.transactions = None
@@ -1573,6 +1579,7 @@ def _workflow(
         SimpleNamespace(),
         sessions,
         SimpleNamespace(
+            async_get_interrupted_session=save,
             async_save_interrupted_session=save,
             async_save_verified_calibration=save,
             async_finalize_verified_calibration=save,
@@ -2173,6 +2180,8 @@ def test_replacing_removed_meter_checks_remaining_active_work(work: str) -> None
             assert builder.list_calls == 0
         if work in {"none", "expired"}:
             await asyncio.gather(*workflow._session_cleanup_tasks.values())
+            assert not workflow._session_cleanup_tasks
+            assert not workflow._cleaning_macs
             assert (await workflow.async_adopt_device("new-meter"))["configuration"] == "new.yaml"
 
     asyncio.run(run())

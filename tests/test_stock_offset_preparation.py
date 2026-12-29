@@ -1075,6 +1075,27 @@ class StockSession(FakeOffsetSession):
         self.configuration_selections: list[tuple[str, ...]] = []
         self.snapshot_communication_scopes: list[tuple[tuple[str, ...], frozenset[int]]] = []
 
+    async def async_capture_calibration_action(
+        self, key: int, *, device_id: int, connection_generation: int,
+        operation_sequence: int, timeout: float,
+    ) -> list[Any]:
+        from time import monotonic
+
+        from custom_components.circuitsetup_energy_meter_helper.log_parser import (
+            CalibrationLogLine,
+        )
+
+        start = len(self.log_lines)
+        await self.async_press_button(key, device_id=device_id)
+        await asyncio.sleep(timeout)
+        captured = self.log_lines[start:]
+        if sum(len(line.encode()) for line in captured) > 512 * 1024:
+            raise ValueError("calibration capture overflow")
+        return [
+            CalibrationLogLine(connection_generation, operation_sequence, monotonic(), line)
+            for line in captured
+        ]
+
     async def async_offset_table_snapshot(
         self, targets: set[str], *, offset_stage: int, **kwargs: Any
     ) -> dict[str, Any]:

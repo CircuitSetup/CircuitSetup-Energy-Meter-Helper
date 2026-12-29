@@ -484,6 +484,41 @@ describe("HelperApi", () => {
     ]) { hass.responses.preview_total_graph = invalid; await expect(api.previewTotalGraph("meter-1", preview.plan_id, preview.source_sha256, meterConfiguration.configuration)).rejects.toThrow("preview_total_graph"); }
   });
 
+  it.each([[12, 5], [42, 21]])("accepts all %i-channel two-pole suggestions (%i named pairs)", async (channels, pairs) => {
+    const hass = new FakeHass();
+    const api = new HelperApi(hass, "entry-1");
+    const candidates = Array.from({ length: pairs }, (_, index) => ({
+      candidate_id: `two-pole-ct${2 * index + 1}-ct${2 * index + 2}`,
+      aggregate_id: `auto-two-pole-ct${2 * index + 1}-ct${2 * index + 2}`,
+      name: `Appliance ${index + 1}`, role: "two_pole",
+      sources: [{ kind: "channel", channel: 2 * index + 1 }, { kind: "channel", channel: 2 * index + 2 }],
+      measurement_method: "two_ct_sum", energy_mode: "consumption",
+      recommended_outputs: { watts: true, amps: true, kwh: true },
+    }));
+    const ids = [...Array.from({ length: 32 }, (_, i) => `report-${i}`), ...candidates.map(c => c.aggregate_id)];
+    const nodes = ids.map(aggregate_id => ({
+      aggregate: { ...meterConfiguration.configuration.aggregates[0], aggregate_id },
+      power_id: `${aggregate_id}-watts`, current_id: `${aggregate_id}-amps`, sources: [],
+      power_required: true, current_required: true, energy_required: true,
+    }));
+    const overlaps = ids.slice(0, 32).flatMap((first_id, i) =>
+      ids.slice(i + 1).map(second_id => ({ first_id, second_id, leaf_channels: [1] })));
+    const preview = {
+      plan_id: "b".repeat(32), source_sha256: "a".repeat(64),
+      automatic_candidates: candidates,
+      automatic_totals: candidates.map(candidate => ({ candidate, enabled: true, outputs: candidate.recommended_outputs })),
+      stale_automatic_total_settings: [],
+      configuration_impact: meterConfiguration.configuration_impact,
+      graph: { native_visibility: [], ordered_nodes: nodes, leaf_channels: {}, independent_overlap_warnings: overlaps },
+    };
+    hass.responses.preview_total_graph = preview;
+    const configuration = { ...meterConfiguration.configuration,
+      channels: Array.from({ length: channels }, (_, index) => ({ ...meterConfiguration.configuration.channels[0]!, channel: index + 1 })),
+    };
+    await expect(api.previewTotalGraph("meter-1", preview.plan_id, preview.source_sha256, configuration))
+      .resolves.toMatchObject({ automatic_candidates: candidates, automatic_totals: preview.automatic_totals });
+  });
+
   it("rejects malformed total sources, outputs, capabilities, and intent", async () => {
     const hass = new FakeHass(); const api = new HelperApi(hass, "entry-1");
     const config = meterInventory.configuration;
@@ -905,6 +940,24 @@ describe("HelperApi", () => {
     expect(hass.messages.find((message) => String(message.type).endsWith("/calibrate_offset"))).toMatchObject({
       preparation_acknowledged: true,
     });
+  });
+
+  it.each([0, 5, 6])("accepts readiness with %i enabled current sensors and requires all voltage roles", async count => {
+    const hass = new FakeHass();
+    const api = new HelperApi(hass, "entry-1");
+    const voltages = readiness.entities.filter(entity => entity.quantity === "voltage");
+    const current = readiness.entities.filter(entity => entity.quantity === "current");
+    const currents = current.slice(0, count);
+    hass.responses.check_offset_readiness = { ...readiness, entities: [...voltages, ...currents] };
+    await expect(api.checkOffsetReadiness("session-1", 0, 1)).resolves.toMatchObject({ ready: true, entities: [...voltages, ...currents] });
+    for (const invalid of [
+      [...voltages.slice(1), ...currents],
+      [...voltages, current[0]!, current[0]!],
+      [...voltages, { ...current[0]!, role: "ct7.current_sensor" }],
+    ]) {
+      hass.responses.check_offset_readiness = { ...readiness, entities: invalid };
+      await expect(api.checkOffsetReadiness("session-1", 0, 1)).rejects.toThrow("check_offset_readiness");
+    }
   });
 
   it("rejects malformed offset session, readiness, and calibration payloads", async () => {

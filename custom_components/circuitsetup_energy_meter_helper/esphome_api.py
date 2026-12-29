@@ -54,6 +54,9 @@ _CALIBRATION_TERMS = (
 )
 _MAX_OFFSET_SNAPSHOT_LINES = 4096
 _MAX_OFFSET_SNAPSHOT_BYTES = 512 * 1024
+_METER_UPDATE_INTERVAL = re.compile(
+    r"\[C\]\[atm90e32(?::\d+)?\]\s*:?\s*Update Interval:\s*(\d{1,2})(?:\.0+)?s$"
+)
 _SECURITY_ERRORS = {
     "EncryptionHelloAPIError",
     "EncryptionPlaintextAPIError",
@@ -159,6 +162,7 @@ class ESPHomeApiSession:
         self._gain_capture_operations: dict[object, tuple[int, int]] = {}
         self._gain_capture_client: Any | None = None
         self._gain_clear_proves_empty = False
+        self.meter_update_interval_s: int | None = None
         self._state_tracker = StateTracker(history_size=100)
         self.key_resolutions: dict[str, EntityKey] = {}
         self.entities: tuple[Any, ...] = ()
@@ -198,7 +202,7 @@ class ESPHomeApiSession:
     async def async_connect(self) -> None:
         """Connect, verify identity, and subscribe before becoming ready."""
         async with self._lifecycle_lock:
-            await self._async_connect_locked()
+            await self._async_connect_locked(dump_config=True)
 
     async def _async_connect_locked(self, *, dump_config: bool = False) -> None:
         if self._closed:
@@ -631,6 +635,7 @@ class ESPHomeApiSession:
         button_name: str,
         dispatched_after: float,
         timeout: float,
+        sibling_button_names: frozenset[str] = frozenset(),
     ) -> asyncio.Task[GainRunEvidence]:
         """Start a bounded raw gain capture before dispatching the button."""
         client = self._ready_client()
@@ -743,6 +748,7 @@ class ESPHomeApiSession:
                     target_instance_id=target_instance_id,
                     button_name=button_name,
                     dispatched_after=dispatched_after,
+                    sibling_button_names=sibling_button_names,
                 )
             finally:
                 self._gain_captures.pop(capture, None)
@@ -761,6 +767,7 @@ class ESPHomeApiSession:
         *,
         button: tuple[int, int] | None = None,
         expected_generation: int | None = None,
+        operation_sequence: int = 0,
     ) -> tuple[int, list[CalibrationLogLine]]:
         """Capture a bounded dump or one native button response on the live connection."""
         async with self._lifecycle_lock:
@@ -772,11 +779,11 @@ class ESPHomeApiSession:
                 )
             captured: list[CalibrationLogLine] = []
             captured_bytes = 0
-            overflowed = False
+            overflow = asyncio.get_running_loop().create_future()
             capturing = button is None
 
             def on_log(message: Any) -> None:
-                nonlocal captured_bytes, capturing, overflowed
+                nonlocal captured_bytes, capturing
                 self._on_log(client, message)
                 if not capturing or client is not self._client or not self.connected:
                     return
@@ -795,11 +802,11 @@ class ESPHomeApiSession:
                         len(captured) >= _MAX_OFFSET_SNAPSHOT_LINES
                         or captured_bytes + size > _MAX_OFFSET_SNAPSHOT_BYTES
                     ):
-                        overflowed = True
+                        overflow.set_result(None)
                         capturing = False
                         return
                     captured.append(
-                        CalibrationLogLine(generation, 0, monotonic(), line)
+                        CalibrationLogLine(generation, operation_sequence, monotonic(), line)
                     )
                     captured_bytes += size
 
@@ -810,39 +817,33 @@ class ESPHomeApiSession:
                 dump_config=button is None,
             )
             self._unsubscribe_logs = unsubscribe
-            deadline = monotonic() + timeout
+            disconnected = self.expect_disconnect()
             try:
                 if button is not None:
                     capturing = True
                     client.button_command(*button)
-                while monotonic() < deadline:
-                    if (
-                        client is not self._client
-                        or not self.connected
-                        or self.connection_generation != generation
-                    ):
-                        raise ESPHomeSessionDisconnectedError(
-                            "connection generation changed during calibration log capture"
-                        )
-                    if overflowed:
-                        raise ESPHomeApiRepairRequired(
-                            "bounded calibration log capture exceeded its capture limit"
-                        )
-                    await asyncio.sleep(min(0.05, max(0.0, deadline - monotonic())))
+                await asyncio.wait(
+                    (disconnected, overflow),
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
                 if (
                     client is not self._client
                     or not self.connected
                     or self.connection_generation != generation
+                    or disconnected.done()
                 ):
                     raise ESPHomeSessionDisconnectedError(
                         "connection generation changed during calibration log capture"
                     )
-                if overflowed:
+                if overflow.done():
                     raise ESPHomeApiRepairRequired(
                         "bounded calibration log capture exceeded its capture limit"
                     )
                 return generation, captured
             finally:
+                disconnected.cancel()
+                overflow.cancel()
                 capturing = False
                 if self._unsubscribe_logs is unsubscribe:
                     self._clear_log_subscription()
@@ -855,6 +856,24 @@ class ESPHomeApiSession:
                     and self.connection_generation == generation
                 ):
                     self._subscribe_normal_logs(client)
+
+    async def async_capture_calibration_action(
+        self,
+        key: int,
+        *,
+        device_id: int,
+        connection_generation: int,
+        operation_sequence: int,
+        timeout: float,
+    ) -> list[CalibrationLogLine]:
+        """Collect one action's continuous logs, independent of the display ring."""
+        _, captured = await self._async_capture_calibration_logs(
+            timeout,
+            button=(key, device_id),
+            expected_generation=connection_generation,
+            operation_sequence=operation_sequence,
+        )
+        return captured
 
     async def async_check_meter_communication(
         self,
@@ -970,6 +989,10 @@ class ESPHomeApiSession:
         text = _strip_terminal_sequences(text)
         for raw_line in text.splitlines():
             line = sanitize_control_text(raw_line).strip()
+            if interval := _METER_UPDATE_INTERVAL.search(line):
+                self.meter_update_interval_s = max(
+                    self.meter_update_interval_s or 0, int(interval[1])
+                )
             if not line or not any(
                 term in line.casefold() for term in _CALIBRATION_TERMS
             ):
@@ -1083,6 +1106,7 @@ class ESPHomeApiSession:
     def _clear_connection_state(self) -> None:
         self.key_resolutions.clear()
         self.entities = ()
+        self.meter_update_interval_s = None
 
     def _cancel_waiters(self) -> None:
         self._state_tracker.cancel_waiters()

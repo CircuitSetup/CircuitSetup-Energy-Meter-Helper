@@ -12,7 +12,7 @@ from typing import Literal, cast
 
 from .config_document import ESPHomeConfigDocument
 from .config_mutator import package_options_from_document
-from .ct_catalog import CTPresetCatalog
+from .ct_catalog import CTPresetCatalog, physical_custom_gain
 from .ct_inventory import CTInventory
 from .meter_configuration import (
     AggregateTotalSource,
@@ -629,7 +629,10 @@ def _stored_request(
                 name=channel.name,
                 reporting_multiplier=channel.reporting_multiplier,
                 custom_gain_ct=(
-                    channel.raw_gain_ct if stored_channel.model_id == "custom" else None
+                    physical_custom_gain(
+                        channel.raw_gain_ct, channel.reporting_multiplier, stored_channel.custom_gain_ct,
+                    )
+                    if stored_channel.model_id == "custom" else None
                 ),
                 custom_label=stored_channel.custom_label,
             )
@@ -913,13 +916,14 @@ def _legacy_request(
     channel_settings = tuple(
         ChannelSettings(
             channel.channel,
-            True,
+            channel.channel not in ct_inventory.disabled_channels,
             channel.name,
             channel.selected_model_id or "custom",
             channel.reporting_multiplier,
-            CircuitRole.BRANCH,
+            CircuitRole.UNUSED if channel.channel in ct_inventory.disabled_channels else CircuitRole.BRANCH,
             _reference_for_channel(channel.channel, topology, voltage_topology),
-            channel.raw_gain_ct if channel.selected_model_id is None else None,
+            physical_custom_gain(channel.raw_gain_ct, channel.reporting_multiplier)
+            if channel.selected_model_id is None else None,
             channel.name if channel.selected_model_id is None else None,
         )
         for channel in ct_inventory.channels
@@ -1265,6 +1269,7 @@ def _validate_graph_block(
         _render_total_updates,
         _saved_total_sensor_ids,
         _select_render_totals,
+        _validate_total_sensor_ids,
     )
 
     has_automatic = "# csemh-automatic-totals:" in document.managed_blocks["aggregates"].content
@@ -1293,6 +1298,7 @@ def _validate_graph_block(
     )
     if _saved_total_sensor_ids(document) and "# csemh-existing-totals: v1" not in document.managed_blocks["aggregates"].content:
         expected = _name_total_sensors(expected, requested, document)
+        _validate_total_sensor_ids(expected, document, topology)
     block = document.managed_blocks["aggregates"]
     actual = _normalize_legacy_doubled_power(block.content)
     if document.sensor_item_indent == 0:
@@ -1630,45 +1636,34 @@ def _root_sensor_items(
 def _root_sensor_blocks(document: ESPHomeConfigDocument) -> tuple[tuple[int, int, dict[str, str]], ...]:
     """Read root sensor fields with their line ranges for bounded source edits."""
     lines = document.code_lines
-    roots = [
-        index
-        for index, line in enumerate(lines)
-        if re.fullmatch(r"sensor\s*:\s*", line)
-    ]
+    # Every sibling bounds an edit, even if its fields are outside our grammar.
+    sequence = re.compile(r"(?P<indent> *)-(?=\s|$)")
+    item_pattern = re.compile(r" *-\s+(?P<key>[a-z][a-z0-9_]*):\s*(?P<value>.*)")
     items: list[tuple[int, int, dict[str, str]]] = []
-    for root in roots:
-        end = next(
-            (
-                index
-                for index in range(root + 1, len(lines))
-                if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:", lines[index])
-            ),
-            len(lines),
-        )
+    for first, end in document.sensor_section_lines:
         candidates = [
             (index, match)
-            for index in range(root + 1, end)
-            if (match := re.fullmatch(
-                r"(?P<indent> *)-\s+(?P<key>[a-z][a-z0-9_]*):\s*(?P<value>.*)",
-                lines[index],
-            )) is not None
+            for index in range(first, end)
+            if (match := sequence.match(lines[index])) is not None
         ]
         if not candidates:
             continue
-        item_indent = min(len(match["indent"]) for _index, match in candidates)
-        starts = [
-            (index, match)
-            for index, match in candidates
-            if len(match["indent"]) == item_indent
-        ]
-        for position, (start, match) in enumerate(starts):
-            stop = starts[position + 1][0] if position + 1 < len(starts) else end
+        item_indent = min(len(match["indent"]) for _, match in candidates)
+        starts = [index for index, match in candidates if len(match["indent"]) == item_indent]
+        field_pattern = re.compile(rf" {{{item_indent + 2}}}(?P<key>[a-z][a-z0-9_]*):\s*(?P<value>.*)")
+        for position, start in enumerate(starts):
+            match = item_pattern.fullmatch(lines[start])
+            if match is None:
+                continue
+            stop = starts[position + 1] if position + 1 < len(starts) else end
+            while stop > start + 1 and (
+                not document.lines[stop - 1].strip()
+                or document.lines[stop - 1].lstrip().startswith("#")
+            ):
+                stop -= 1
             fields = {match["key"]: match["value"].strip()}
             for line in lines[start + 1 : stop]:
-                field = re.fullmatch(
-                    rf" {{{item_indent + 2}}}(?P<key>[a-z][a-z0-9_]*):\s*(?P<value>.*)",
-                    line,
-                )
+                field = field_pattern.fullmatch(line)
                 if field is None:
                     continue
                 if field["key"] in fields:
@@ -1755,22 +1750,6 @@ def _explicit_total_calculation_ids(document: ESPHomeConfigDocument) -> frozense
         sensor_id for item in _root_sensor_items(document)
         if "lambda" in item
         and _LEGACY_TOTAL_ID.fullmatch(sensor_id := _plain_sensor_scalar(item.get("id", "")))
-    )
-
-
-def _legacy_template_total_ids(
-    document: ESPHomeConfigDocument, channels: tuple[ChannelSettings, ...]
-) -> tuple[str, ...]:
-    """Return root template W/A totals safe to replace with managed equivalents."""
-    items = _legacy_template_total_items(document)
-    aggregates, _parents = _legacy_aggregates(
-        document, channels, _default_total_groups(document, channels), frozenset()
-    )
-    accepted = {aggregate.aggregate_id for aggregate in aggregates}
-    return tuple(
-        sensor_id for sensor_id in items
-        if (match := _LEGACY_TOTAL_ID.fullmatch(sensor_id)) is not None
-        and _legacy_aggregate_id(match["label"]) in accepted
     )
 
 

@@ -122,6 +122,13 @@ def test_owned_gain_blocks_follow_source_order() -> None:
     assert _effective(content)["meter_main1"] == (7401, 7402, 7403)
 
 
+def test_calibration_removes_legacy_gain_with_extra_whitespace() -> None:
+    before = _stock() + _legacy_block((7401, 7402, 7403), (7501, 7502, 7503))
+    before = before.replace("gain_voltage: 7401", "gain_voltage:  7401")
+    after = apply_voltage_gain_changes(before, _topology(), {"meter_main1": (7450,) * 3})
+    assert _effective(after) == {"meter_main1": (7450,) * 3, "meter_main2": (7501, 7502, 7503)}
+
+
 def test_empty_write_migrates_legacy_gains_without_changing_effective_values() -> None:
     before = _stock() + _legacy_block((7401, 7305, 7403), (7310, 7502, 7310))
 

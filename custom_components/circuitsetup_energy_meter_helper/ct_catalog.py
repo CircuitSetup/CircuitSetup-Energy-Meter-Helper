@@ -55,6 +55,24 @@ def raw_gain(gain: int, multiplier: float) -> int:
     return _require_gain(result)
 
 
+def physical_custom_gain(
+    raw_gain_ct: int, reporting_multiplier: float, stored_gain: int | None = None,
+) -> int | None:
+    """Keep verified input precision or recover a physical gain from the register."""
+    if stored_gain is not None:
+        try:
+            if raw_gain(stored_gain, reporting_multiplier) == raw_gain_ct:
+                return stored_gain
+        except ValueError:
+            pass
+    physical_gain = round(raw_gain_ct * reporting_multiplier)
+    if physical_gain <= 65535:
+        return physical_gain
+    if raw_gain(65535, reporting_multiplier) == raw_gain_ct:
+        return 65535
+    return None
+
+
 def round_half_up(value: float) -> int:
     """Round a gain calculation without banker's-rounding surprises."""
     if not math.isfinite(value):
@@ -123,5 +141,10 @@ class CTPresetCatalog:
         _require_gain(raw_gain)
         if not math.isfinite(multiplier) or multiplier <= 0:
             raise ValueError("multiplier must be finite and positive")
-        matches = self.by_default_gain(round_half_up(raw_gain * multiplier))
+        matches = (
+            tuple(preset for preset in self.presets
+                if preset.default_gain_ct is not None and raw_gain_for_preset(preset, multiplier) == raw_gain)
+            if multiplier in REPORTING_MULTIPLIERS
+            else self.by_default_gain(round_half_up(raw_gain * multiplier))
+        )
         return matches[0].model_id if len(matches) == 1 else None

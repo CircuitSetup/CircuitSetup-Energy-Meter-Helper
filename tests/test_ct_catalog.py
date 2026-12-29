@@ -15,6 +15,7 @@ from custom_components.circuitsetup_energy_meter_helper.ct_catalog import (
     CTPreset,
     CTPresetCatalog,
     custom_preset,
+    physical_custom_gain,
     raw_gain_for_preset,
 )
 
@@ -79,6 +80,24 @@ def test_gain_math_is_half_up_and_only_unique_physical_gains_infer() -> None:
     assert catalog.infer_model(11143, 1) == "sct_006_20a_25ma"
     assert catalog.infer_model(27518, 1) is None
     assert catalog.infer_model(1, 1) is None
+
+
+@pytest.mark.parametrize("multiplier", [1.0, 2.0, 4.0, 8.0])
+def test_infer_preset_from_rounded_ct_register(multiplier: float) -> None:
+    catalog = CTPresetCatalog.load()
+    ambiguous_models = {"sct_013_000_100a_50ma", "sct_024_200a_100ma"}
+    for preset in catalog.presets:
+        raw = raw_gain_for_preset(preset, multiplier)
+        assert catalog.infer_model(raw, multiplier) == (
+            None if preset.model_id in ambiguous_models else preset.model_id
+        )
+
+
+def test_physical_custom_gain_preserves_verified_precision_and_honors_limits() -> None:
+    assert physical_custom_gain(5000, 4.0, 19999) == 19999
+    assert physical_custom_gain(5000, 4.0, 5000) == 20000
+    assert physical_custom_gain(8192, 8.0) == 65535
+    assert physical_custom_gain(8193, 8.0) is None
 
 
 def test_custom_requires_a_bounded_gain_label_and_explicit_acknowledgement() -> None:

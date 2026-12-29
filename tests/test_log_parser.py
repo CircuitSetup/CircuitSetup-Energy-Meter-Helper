@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -424,6 +425,36 @@ def test_parses_both_completed_gain_runs_from_one_meter_board() -> None:
 
     assert tuple(item.instance_id for item in evidence) == ("addon1_1", "addon1_2")
     assert all(item.immediate_apply_acceptable for item in evidence)
+
+
+def test_renamed_gain_button_only_ends_a_completed_sibling_operation() -> None:
+    first = log_lines("gain_success.log")
+    first[0] = replace(first[0], line="[I][atm90e32:012] Main 1 Run Gain")
+    second = [
+        replace(item, line=item.line.replace("meter_main1", "meter_main2"))
+        for item in log_lines("gain_success.log", start=30.0)
+    ]
+    second[0] = replace(second[0], line="[I][atm90e32:012] Main 2 Run Gain")
+    arguments = {
+        "connection_generation": 3,
+        "operation_sequence": 8,
+        "dispatched_after": 10.0,
+    }
+    for target, name, other in (
+        ("meter_main1", "Main 1 Run Gain", "Main 2 Run Gain"),
+        ("meter_main2", "Main 2 Run Gain", "Main 1 Run Gain"),
+    ):
+        assert parse_gain_run(
+            first + second, **arguments, target_instance_id=target,
+            button_name=name, sibling_button_names=frozenset({other}),
+        ).immediate_apply_acceptable
+
+    press = replace(second[0], arrived_at=first[-1].arrived_at - 0.5)
+    with pytest.raises(LogEvidenceError, match="interleaved button"):
+        parse_gain_run(
+            first + [press] + second[1:], **arguments, target_instance_id="meter_main1",
+            button_name="Main 1 Run Gain", sibling_button_names=frozenset({"Main 2 Run Gain"}),
+        )
 
 
 def test_gain_correlation_rejects_predispatch_wrong_generation_and_interleaving() -> (

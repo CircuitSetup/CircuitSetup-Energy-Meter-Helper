@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, cast
 
-from .entity_binding import BoundEntity, MeterBinding, OffsetControlStatus
+from .entity_binding import (
+    BoundEntity,
+    MeterBinding,
+    OffsetControlStatus,
+)
 
 
 class PreflightCode(StrEnum):
@@ -127,12 +131,25 @@ def _validate_binding(binding: MeterBinding) -> list[PreflightIssue]:
         )
 
     expected: list[tuple[BoundEntity, str, str]] = []
+    for channel in binding.channels:
+        if not channel.has_confirmed_identity():
+            issues.append(
+                PreflightIssue(
+                    PreflightCode.UNAVAILABLE,
+                    channel.reference_current.role,
+                    "Confirm the installed CT name and channel before calibrating",
+                )
+            )
     for group in binding.groups:
         expected.append((group.voltage_reference, "number", "V"))
         expected.extend((entity, "number", "A") for entity in group.current_references)
         expected.extend((entity, "button", "") for entity in group.buttons)
         expected.extend((entity, "sensor", "V") for entity in group.voltage_sensors)
-        expected.extend((entity, "sensor", "A") for entity in group.current_sensors)
+        expected.extend(
+            (entity, "sensor", "A")
+            for entity in group.current_sensors
+            if entity is not None
+        )
     issues.extend(_validate_entities(expected))
     return issues
 

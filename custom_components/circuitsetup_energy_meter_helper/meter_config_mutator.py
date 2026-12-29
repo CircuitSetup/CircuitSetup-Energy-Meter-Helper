@@ -1062,6 +1062,8 @@ def _select_render_totals(
 
 def _replacement_daily_energy(document: ESPHomeConfigDocument, replacements: str) -> tuple[tuple[int, int, dict[str, str]], ...]:
     document = ESPHomeConfigDocument.parse(replace_managed_block(document.content, "aggregates", ""))
+    if replacements and document.writable_sensor_span is None:
+        raise SourceOwnedTotalEditError("Existing sensors are outside a safely writable sensor section")
     powers = {item["id"].removeprefix("!extend ") for item in _managed_sensor_items(replacements, 2)
         if item.get("id", "").startswith("!extend ")} if replacements else set()
     supported = _source_daily_energy_items(document, include_hidden=True)
@@ -1164,7 +1166,7 @@ def _render_total_updates(
     if not replacements:
         if named_ids or _saved_total_sensor_ids(document):
             body = _name_total_sensors(body, requested, document)
-        _validate_total_sensor_ids(body, document)
+        _validate_total_sensor_ids(body, document, topology)
         return body
     bindings = _existing_total_bindings(requested, topology, document, replacements)
     rendered: set[str] = set()
@@ -1197,7 +1199,7 @@ def _render_total_updates(
     body = "  # csemh-existing-totals: v1\n" + metadata + hidden + body
     if named_ids or _saved_total_sensor_ids(document):
         body = _name_total_sensors(body, requested, document)
-    _validate_total_sensor_ids(body, document)
+    _validate_total_sensor_ids(body, document, topology)
     return body
 
 
@@ -1256,7 +1258,6 @@ def _name_total_sensors(body: str, requested: MeterConfigurationRequest, documen
         return body
     # Only sensor declarations and references change; names and encoded graph metadata do not.
     body = _replace_total_sensor_ids(body, mapping)
-    _validate_total_sensor_ids(body, document)
     return "  # csemh-sensor-ids: " + json.dumps(mapping, separators=(",", ":"), sort_keys=True) + "\n" + body
 
 
@@ -1265,9 +1266,20 @@ def _replace_total_sensor_ids(body: str, mapping: dict[str, str]) -> str:
         lambda match: match[1] + mapping.get(match[2], match[2]), body)
 
 
-def _validate_total_sensor_ids(body: str, document: ESPHomeConfigDocument) -> None:
+def _validate_total_sensor_ids(
+    body: str, document: ESPHomeConfigDocument, topology: MeterTopology,
+) -> None:
     base = ESPHomeConfigDocument.parse(replace_managed_block(document.content, "aggregates", ""))
     existing = {_plain_sensor_scalar(item.get("id", "")) for item in _root_sensor_items(base)}
+    existing.update(
+        f"ct{channel}{suffix}"
+        for channel in range(1, topology.ct_count + 1)
+        for suffix in ("Watts", "Amps")
+    )
+    for total in native_total_sources(topology):
+        existing.update((total.power_id, total.current_id))
+        if total.existing_energy_id is not None:
+            existing.add(total.existing_energy_id)
     generated = [_plain_sensor_scalar(item.get("id", "")) for item in _managed_sensor_items(body, 2)
         if "platform" in item]
     if len(generated) != len(set(generated)) or existing.intersection(generated):

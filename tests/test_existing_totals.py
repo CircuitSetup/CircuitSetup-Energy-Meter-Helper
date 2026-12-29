@@ -458,6 +458,47 @@ def test_custom_native_totals_adoption_does_not_authorize_default_visibility_cha
             overall=replace(requested.default_totals.overall, watts=not requested.default_totals.overall.watts))))
 
 
+def test_energy_span_stops_at_a_noncanonical_sibling() -> None:
+    from custom_components.circuitsetup_energy_meter_helper.meter_inventory import (
+        _root_sensor_blocks,
+    )
+
+    source = _existing_custom_totals()
+    sibling = "  - platform : template\n    name : Keep Me\n"
+    document = ESPHomeConfigDocument.parse(source + sibling)
+    _, end, _ = next(
+        item for item in _root_sensor_blocks(document) if item[2].get("power_id") == "totalAC2Watts"
+    )
+    assert "".join(document.lines[end:]).lstrip("\n") == sibling
+
+
+def test_disabling_existing_energy_preserves_following_quoted_section() -> None:
+    suffix = '\n# Keep the logger settings\n"logger":\n  level: WARN\n'
+    source = _existing_custom_totals() + suffix
+
+    async def run() -> None:
+        workflow, plan, _, _, _ = await _persisted_totals_workflow(
+            source, topology=_inventory(source).topology,
+        )
+        current = plan.inventory.configuration
+        requested = replace(
+            current,
+            aggregates=tuple(
+                replace(total, outputs=replace(total.outputs, kwh=False))
+                if total.aggregate_id == "total-ac2" else total
+                for total in current.aggregates
+            ),
+            totals_change_intent=TotalsChangeIntent(adopt_managed_totals=True),
+        )
+        preview = await workflow._async_preview_meter_configuration(plan, requested)
+        proposed = workflow.transactions._transaction(preview.transaction_id).plan.proposed_content
+        assert "power_id: totalAC2Watts" not in proposed
+        assert "# Keep the logger settings\n" in proposed
+        assert proposed.endswith('"logger":\n  level: WARN\n')
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("invalid", ("hidden", "unknown_id", "unknown_name", "duplicate", "overridden_units"))
 def test_existing_energy_detection_does_not_guess_ambiguous_or_hidden_sensors(invalid: str) -> None:
     source = _existing_custom_totals(energy_ids=True)

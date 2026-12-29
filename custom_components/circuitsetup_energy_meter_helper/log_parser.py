@@ -403,6 +403,7 @@ def parse_gain_run(
     target_instance_id: str,
     button_name: str,
     dispatched_after: float,
+    sibling_button_names: frozenset[str] = frozenset(),
 ) -> GainRunEvidence:
     """Parse one post-dispatch, generation-local gain operation."""
     matching = sorted(
@@ -436,7 +437,7 @@ def parse_gain_run(
     operation_end = len(matching)
     for index, item in enumerate(matching[button_index + 1 :], start=button_index + 1):
         instance = _instance(item.line)
-        if _button_text(item.line, button_name) is not None:
+        if _button_text(item.line, button_name, sibling_button_names) is not None:
             if terminal_seen:
                 operation_end = index
                 break
@@ -1558,7 +1559,11 @@ def _offset_log_category(
     return None
 
 
-def _button_text(line: str, expected_name: str) -> str | None:
+def _button_text(
+    line: str,
+    expected_name: str,
+    sibling_names: frozenset[str] = frozenset(),
+) -> str | None:
     match = _BUTTON_RE.search(line)
     if match is None:
         return None
@@ -1566,7 +1571,10 @@ def _button_text(line: str, expected_name: str) -> str | None:
     if text.startswith("[CALIBRATION]"):
         return None
     # Current firmware shares its tag with measurements and diagnostics.
-    if match["legacy"] or text == expected_name or _METER_BUTTON_NAME.fullmatch(text):
+    if (
+        match["legacy"] or text == expected_name or text in sibling_names
+        or _METER_BUTTON_NAME.fullmatch(text)
+    ):
         return text
     return None
 

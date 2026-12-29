@@ -55,7 +55,11 @@ def proven_sensors(
     """Require exact configured native names, units and one-to-one object identity."""
     catalog = EntityCatalog(entities, generation)
     anchors = (
-        {item.channel: item.current_sensor.descriptor for item in binding.channels}
+        {
+            item.channel: item.current_sensor.descriptor
+            for item in binding.channels
+            if item.current_sensor is not None
+        }
         if binding
         else {}
     )

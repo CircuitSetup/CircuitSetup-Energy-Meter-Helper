@@ -171,6 +171,7 @@ class ESPHomeConfigDocument:
     configured_offset_fields: tuple[str, ...] = ()
     configured_offset_entries: tuple[tuple[str | None, str], ...] = ()
     configured_offset_phase_entries: tuple[tuple[str | None, str, str], ...] = ()
+    sensor_section_lines: tuple[tuple[int, int], ...] = ()
 
     @classmethod
     def parse(cls, content: str) -> ESPHomeConfigDocument:
@@ -221,7 +222,8 @@ class _DocumentParser:
     ) -> ESPHomeConfigDocument:
         project = self._nested_scalar("esphome", "project", "name")
         dashboard = self._section_scalar("dashboard_import", "package_import_url")
-        sensor = self._writable_sensor_section()
+        roots = self._root_mappings()
+        sensor = self._writable_sensor_section(roots)
         package_references = self._package_references()
         substitutions = self._substitutions()
         offset_entries, offset_phase_entries = self._configured_offset_entries(sensor, substitutions)
@@ -250,6 +252,13 @@ class _DocumentParser:
             configured_offset_fields=tuple(sorted({field for _, field in offset_entries})),
             configured_offset_entries=offset_entries,
             configured_offset_phase_entries=offset_phase_entries,
+            sensor_section_lines=tuple(
+                (index + 1, end)
+                for (index, mapping), end in zip(
+                    roots, [*(index for index, _ in roots[1:]), len(self.lines)],
+                )
+                if mapping.key == "sensor" and not self._has_value(mapping.rest)
+            ),
         )
 
     def _unresolved_package_sources(
@@ -348,7 +357,7 @@ class _DocumentParser:
             value = substitution.value if substitution is not None else value
         return value if _METER_INSTANCE_RE.fullmatch(value) else None
 
-    def _writable_sensor_section(self) -> tuple[SourceSpan, int] | None:
+    def _root_mappings(self) -> list[tuple[int, _Mapping]]:
         roots: list[tuple[int, _Mapping]] = []
         for index, body in enumerate(self._bodies):
             if (
@@ -360,11 +369,14 @@ class _DocumentParser:
             mapping = self._mapping(index)
             if mapping is not None and mapping.indent == 0:
                 roots.append((index, mapping))
+        return roots
+
+    def _writable_sensor_section(self, roots: list[tuple[int, _Mapping]]) -> tuple[SourceSpan, int] | None:
         matches = [(index, mapping) for index, mapping in roots if mapping.key == "sensor"]
         if len(matches) != 1:
             return None
-        start_index, mapping = matches[0]
-        if self._has_value(mapping.rest):
+        start_index, sensor_mapping = matches[0]
+        if self._has_value(sensor_mapping.rest):
             return None
         end_index = next(
             (index for index, _ in roots if index > start_index), len(self.lines)

@@ -66,6 +66,69 @@ async def connected_client(
     return client, ws
 
 
+@pytest.mark.parametrize("stage", ("greeting", "auth", "auth_send", "command", "stream", "malformed", "close"))
+def test_silent_or_malformed_builder_settles_requests_and_allows_reconnect(
+    monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    from custom_components.circuitsetup_energy_meter_helper import device_builder
+
+    monkeypatch.setattr(device_builder, "_REQUEST_TIMEOUT", 0.03)
+    monkeypatch.setattr(device_builder, "_JOB_IDLE_TIMEOUT", 0.03)
+
+    async def run() -> None:
+        info = {"server_version": "1.0", "requires_auth": False}
+        ws = FakeWebSocket(info)
+        if stage == "greeting":
+            ws._received.get_nowait()
+        elif stage in {"auth", "auth_send"}:
+            ws._received.get_nowait()
+            ws._received.put_nowait({**info, "requires_auth": True})
+            if stage == "auth_send":
+                monkeypatch.setattr(ws, "send_json", lambda _: asyncio.Event().wait())
+        elif stage == "close":
+            monkeypatch.setattr(ws, "close", asyncio.Event().wait)
+        client = DeviceBuilderClient("http://builder", token="token", connect=lambda _: ws)
+        if stage in ("greeting", "auth", "auth_send"):
+            operation = client.async_connect()
+        else:
+            await client.async_connect()
+            if stage == "malformed":
+                await ws._received.put({"message_id": "1", "other": "bad reply"})
+            operation = client.async_validate("meter.yaml") if stage == "stream" else client.async_list_devices()
+        with pytest.raises(ConnectionError, match="invalid" if stage == "malformed" else "timed out"):
+            await asyncio.wait_for(operation, 0.5)
+        assert not client._pending and not client._stream_futures and not client._stream_handlers
+        if stage == "malformed":
+            await client.async_disconnect()
+        assert not client.connected
+        if stage != "close":
+            assert ws.closed
+        ws = FakeWebSocket(info)
+        await client.async_connect()
+        await client.async_disconnect()
+
+    asyncio.run(run())
+
+
+def test_builder_progress_renews_the_job_idle_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        client, ws = await connected_client()
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now)
+        task = asyncio.create_task(client.async_validate("meter.yaml"))
+        await asyncio.sleep(0)
+        for i in range(3):
+            now += 100
+            await ws.send_event("1", "output", f"stage {i}")
+            await asyncio.sleep(0)
+        await ws.send_event("1", "result", {"success": True, "code": 0})
+        assert (await task).success
+        await client.async_disconnect()
+
+    asyncio.run(run())
+
+
 def test_trusted_server_skips_auth() -> None:
     """Trusted Supervisor ingress needs no bearer token."""
 

@@ -472,7 +472,7 @@ def _strip_legacy_gains(content: str, topology: MeterTopology) -> str:
             )
             for index in range(phase_start + 1, phase_end):
                 code = _managed_code(normalized[index])
-                if re.fullmatch(r"      gain_voltage: [1-9]\d*", code):
+                if re.fullmatch(r"      gain_voltage:\s*[1-9]\d*", code):
                     remove.add(index)
             if not any(
                 _managed_code(normalized[index]).strip() and index not in remove

@@ -40,7 +40,7 @@ export interface PreviousDraft {
   } | null;
 }
 
-function quarantine({meter, labels}: DraftRecord): PreviousDraft | null {
+export function quarantineDraft({meter, labels}: DraftRecord): PreviousDraft | null {
   if (!meter) return {labels, previous: null};
   if (typeof meter.meter?.friendly_name !== "string" || !Array.isArray(meter.channels)
     || meter.channels.length < 6 || meter.channels.length > 42 || meter.channels.length % 6 !== 0
@@ -64,7 +64,7 @@ export function readDraft(key: string | null, source: MeterConfiguration): Draft
         item.labels.length > 42 || item.labels.some(({channel,name}) =>
           !Number.isInteger(channel) || channel < 1 || channel > 42 || typeof name !== "string") ||
         new Set(item.labels.map(x => x.channel)).size !== item.labels.length) return null;
-    if (item.source !== source.source_sha256) return quarantine(item);
+    if (item.source !== source.source_sha256) return quarantineDraft(item);
     if (item.labels.some(item => item.channel > source.topology.ct_count)) return null;
     if (item.meter) {
       try {

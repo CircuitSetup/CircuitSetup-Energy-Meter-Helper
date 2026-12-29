@@ -1,18 +1,37 @@
 import { expect, test, type Page } from "@playwright/test";
 
-async function idleMeter(page: Page, addons = 0) {
+const fixtureTeardowns = new WeakMap<Page, () => Promise<void>>();
+test.afterEach(async ({ page }) => { await fixtureTeardowns.get(page)?.(); });
+
+async function idleMeter(page: Page, addons = 0, previewDelay = 0) {
   const endpoint = `http://127.0.0.1:${process.env.CSEMH_FIXTURE_PORT ?? 4174}/rpc?fixture=main-only&session=home-${crypto.randomUUID()}&addons=${addons}`;
   const operations: string[] = [];
+  const finished: string[] = [];
   const errors: string[] = [];
+  const pending = new Set<Promise<void>>();
+  let stopping = false;
+  const drain = async () => {
+    while (pending.size) await Promise.all(pending);
+  };
+  fixtureTeardowns.set(page, async () => {
+    stopping = true;
+    await drain();
+    expect(errors).toEqual([]);
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/firmware_index.json", route => route.fulfill({json:[]}));
   let sample: ((watts: number | null) => void) | null = null;
   await page.routeWebSocket("**/api/websocket", socket => {
+    let closed = false;
+    socket.onClose(() => { closed = true; });
     socket.send(JSON.stringify({type:"auth_required"}));
-    socket.onMessage(async raw => {
+    const respond = (value: object) => {
+      if (!closed && !stopping) socket.send(JSON.stringify(value));
+    };
+    const receive = async (raw: string | Buffer) => {
       const frame = JSON.parse(String(raw));
       const op = frame.type.split("/").pop();
-      if (op === "auth") return socket.send(JSON.stringify({type:"auth_ok"}));
+      if (op === "auth") return respond({type:"auth_ok"});
       operations.push(op);
       let result: unknown;
       if (op === "get_meter_overview") {
@@ -21,24 +40,35 @@ async function idleMeter(page: Page, addons = 0) {
       } else if (op === "subscribe_meter_readings") {
         result = null;
         let sampleId = 0;
-        sample = watts => socket.send(JSON.stringify({type:"event",id:frame.id,event:{
+        sample = watts => respond({type:"event",id:frame.id,event:{
           device_id:"meter-1",connected:watts !== null,connection_generation:1,voltage_references:[],
           channels:[{channel:1,amps:null,watts:watts === null ? null : {value:watts,unit:"W",stale:false,age_seconds:0.2,
-            connection_generation:1,sample_id:String(++sampleId)}}]}}));
+            connection_generation:1,sample_id:String(++sampleId)}}]}});
       } else {
+        if (op === "preview_total_graph" && previewDelay) {
+          await new Promise(resolve => setTimeout(resolve, previewDelay));
+        }
         const response = await page.request.post(endpoint,{data:frame});
         if (!response.ok()) {
-          socket.send(JSON.stringify({type:"result",success:false,id:frame.id,error:{code:"fixture_error",message:"Rejected"}}));
+          respond({type:"result",success:false,id:frame.id,error:{code:"fixture_error",message:"Rejected"}});
           return;
         }
         result = await response.json();
       }
-      socket.send(JSON.stringify({type:"result",id:frame.id,success:true,result}));
+      finished.push(op);
+      respond({type:"result",id:frame.id,success:true,result});
+    };
+    socket.onMessage(raw => {
+      if (closed || stopping) return;
+      const request = receive(raw)
+        .catch((error: Error) => { errors.push(error.message); })
+        .finally(() => { pending.delete(request); });
+      pending.add(request);
     });
   });
   await page.goto("/test/harness.html");
   await expect(page.getByRole("heading",{name:"CircuitSetup meter"})).toBeVisible();
-  return {operations,errors, send:(watts:number | null)=>sample!(watts)};
+  return {operations, finished, errors, drain, send:(watts:number | null)=>sample!(watts)};
 }
 
 test("live readings reconnect automatically and allow immediate retry without reopening", async ({page}) => {
@@ -66,7 +96,7 @@ test("live readings reconnect automatically and allow immediate retry without re
 for (const [width,addons] of [[390,6],[320,1],[1280,0]] as const) {
   test(`${width}px circuit editor, independent drafts, direct correction and review`,async({page},info)=>{
     await page.setViewportSize({width,height:844});
-    const {operations,errors}=await idleMeter(page,addons);
+    const {operations,finished,errors,drain}=await idleMeter(page,addons,150);
     const edit=page.locator("[data-action=edit-circuits]");
     await edit.click();
     const first=page.getByLabel("CT1 name",{exact:true});
@@ -92,6 +122,9 @@ for (const [width,addons] of [[390,6],[320,1],[1280,0]] as const) {
     await first.fill("Kitchen");
     await page.getByLabel("Meter configuration",{exact:true}).check();
     await expect(first).toHaveValue("Panel feed");
+    await expect.poll(() => operations.filter(op => op === "preview_total_graph").length).toBeGreaterThan(0);
+    await drain();
+    expect(finished).toContain("preview_total_graph");
     await page.reload();
     await edit.click();
     await expect(first).toHaveValue("Panel feed");
@@ -108,6 +141,21 @@ for (const [width,addons] of [[390,6],[320,1],[1280,0]] as const) {
     expect(errors).toEqual([]);
   });
 }
+
+test("validates five named circuit pairs returned by the backend before review", async ({page}) => {
+  await idleMeter(page, 1);
+  await page.locator("[data-action=edit-circuits]").click();
+  for (let channel = 1; channel <= 10; channel++) {
+    if (channel === 7) await page.locator('[data-board-tab="1"]').click();
+    const pair = Math.ceil(channel / 2);
+    await page.getByLabel(`CT${channel} name`, { exact: true }).fill(`Appliance ${pair} L${(channel + 1) % 2 + 1}`);
+  }
+  await page.getByRole("button", {name:"Configure totals"}).click();
+  await expect(page.locator(".automatic-total-card")).toHaveCount(5);
+  await page.getByRole("button", {name:"Back to circuits"}).click();
+  await page.getByRole("button", {name:"Review configuration changes"}).click();
+  await expect(page.getByRole("button", {name:"Save and validate configuration"})).toBeVisible();
+});
 
 test("guided identification waits for a post-switch sample and explicit naming",async({page},info)=>{
   await page.setViewportSize({width:320,height:844});

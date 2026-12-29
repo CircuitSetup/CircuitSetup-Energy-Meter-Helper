@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
 from time import monotonic
@@ -668,7 +668,8 @@ def test_restore_capture_survives_public_ring_rollover_and_checks_late_failure()
         await asyncio.sleep(0)
         assert client.on_log is not None
         client.on_log(SimpleNamespace(message=_restore_dump(("addon1_1",))))
-        await asyncio.sleep(0.005)
+        # Deliver the failure on the next loop turn without racing the capture deadline.
+        await asyncio.sleep(0)
         client.on_log(
             SimpleNamespace(
                 message="[E] [CALIBRATION][addon1_1] Gain verification failed!"
@@ -757,6 +758,28 @@ def test_gain_capture_survives_public_ring_rollover() -> None:
 
         assert (await pending).instance_id == "meter_main1"
         assert len(session.log_lines) <= 2
+
+    asyncio.run(run())
+
+
+def test_native_meter_cadence_uses_fresh_atm_dump_and_resets_on_reconnect() -> None:
+    async def run() -> None:
+        first, second = FakeClient(), FakeClient()
+        session = make_session([first, second])
+        await session.async_connect()
+        assert first.dump_configs == [True]
+        assert first.on_log is not None
+        first.on_log(SimpleNamespace(
+            message="[C][sensor:111]: Update Interval: 60.0s\n"
+                    "[C][atm90e32:366]:   Update Interval: 30.0s\n"
+                    "[C][atm90e32:366]:   Update Interval: 5.0s"
+        ))
+        assert session.meter_update_interval_s == 30
+        await session.async_reconnect()
+        assert session.meter_update_interval_s is None
+        assert second.on_log is not None
+        second.on_log(SimpleNamespace(message="[C][atm90e32:366]: Update Interval: 60.0s"))
+        assert session.meter_update_interval_s == 60
 
     asyncio.run(run())
 
@@ -874,6 +897,43 @@ def test_engine_gain_waiter_uses_real_session_capture_signature() -> None:
             )
         )
         assert (await pending).instance_id == "meter_main1"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_prepared_offset_action_reads_direct_capture_after_ring_rollover(late_failure) -> None:
+    from test_preflight import binding_with_offset_controls
+
+    fixture = (Path(__file__).parent / "fixtures" / "logs" / "offset_success.log").read_text(encoding="utf-8")
+    button_name = fixture.splitlines()[0].split("] ")[-1]
+    controls = binding_with_offset_controls().offset_capability.controls[0]
+    button = replace(controls.run_offset, descriptor=replace(controls.run_offset.descriptor, name=button_name))
+
+    class OffsetClient(FakeClient):
+        def button_command(self, key: int, device_id: int = 0) -> None:
+            super().button_command(key, device_id)
+            assert self.on_log is not None
+            self.on_log(SimpleNamespace(message=fixture))
+            if late_failure:
+                asyncio.get_running_loop().call_later(
+                    0.005, self.on_log,
+                    SimpleNamespace(message="[E][atm90e32] SPI read mismatch"),
+                )
+
+    async def run() -> None:
+        session = make_session([OffsetClient()], max_log_lines=1)
+        await session.async_connect()
+        engine = CalibrationEngine(SessionManager(), lambda *_: asyncio.sleep(0), evidence_timeout=0.02)
+        action = engine._prepared_offset_action(
+            "aabbccddeeff", session, button, "meter_main1", 1,
+            session.connection_generation, clear=False, timing_policy=None,
+        )
+        if late_failure:
+            with pytest.raises(LogEvidenceError, match="SPI read mismatch"):
+                await action
+        else:
+            assert (await action).flash_saved
 
     asyncio.run(run())
 

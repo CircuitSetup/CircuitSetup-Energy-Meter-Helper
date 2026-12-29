@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from enum import Enum
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Protocol
 
 # isort: off
@@ -22,7 +22,7 @@ from homeassistant.core import HomeAssistant
 import voluptuous as vol
 # isort: on
 
-from .calibration_engine import CalibrationStabilityError
+from .calibration_engine import CalibrationStabilityError, InterruptedGainRecoveryError
 from .config_mutator import ConfigMutationError
 from .config_transaction import RollbackFailedError
 from .const import CONF_ESPHOME_ENTRY_ID, DATA_PANEL_REBIND_ENTRY_ID, DOMAIN
@@ -36,6 +36,8 @@ from .meter_config_mutator import (
     SourceOwnedTotalEditError,
 )
 from .meter_configuration import (
+    MAX_AGGREGATES,
+    MAX_VOLTAGE_REFERENCES,
     AggregateTotalSource,
     AutomaticTotalSettings,
     BoardTotalSettings,
@@ -166,6 +168,8 @@ _MAX_ITEMS = 100
 _MAX_DEPTH = 8
 _MAX_STRING_BYTES = 32_768
 _MAX_PAYLOAD_BYTES = 64 * 1024
+_MAX_GRAPH_BYTES = 512 * 1024
+_MAX_OVERLAP_PAIRS = math.comb(MAX_AGGREGATES + 42 // 2, 2)
 _MAX_PENDING_EVENTS = 32
 _FORBIDDEN_KEY = re.compile(
     r"(?:^|_)(?:api_?key|content|credential|encryption(?:_key)?|logs?|noise_?psk|"
@@ -949,12 +953,17 @@ class _Router:
             await async_reconcile_issues(
                 self.hass, msg["entry_id"], operation, signals_from_result(result)
             )
-            payload = sanitize_payload(
-                result,
-                allow_label_targets=operation in {"preview_ha_labels", "set_ha_labels"},
-                allow_transaction_change_keys=msg["type"] in _TRANSACTION_STATUS_COMMANDS,
-                allow_nested_transaction=operation in {"get_active_work", "preview_offset_preparation", "preview_offset_finalization"},
-            )
+            if operation == "preview_total_graph":
+                payload = await self.hass.async_add_executor_job(
+                    partial(sanitize_payload, result, allow_total_graph=True)
+                )
+            else:
+                payload = sanitize_payload(
+                    result,
+                    allow_label_targets=operation in {"preview_ha_labels", "set_ha_labels"},
+                    allow_transaction_change_keys=msg["type"] in _TRANSACTION_STATUS_COMMANDS,
+                    allow_nested_transaction=operation in {"get_active_work", "preview_offset_preparation", "preview_offset_finalization"},
+                )
             connection.send_result(msg["id"], payload)
         except asyncio.CancelledError as error:
             if controller is not None:
@@ -1157,9 +1166,10 @@ def _handler(command: str) -> websocket_api.WebSocketCommandHandler:
         else:
             await router.call(connection, msg)
 
-    decorated = websocket_api.async_response(handle)
+    # Reads can acquire recovery leases and expose the same data as the admin panel.
+    decorated = websocket_api.require_admin(websocket_api.async_response(handle))
     if preview_configuration:
-        admin_decorated = websocket_api.require_admin(decorated) if command in MUTATION_COMMANDS else decorated
+        admin_decorated = decorated
 
         @wraps(admin_decorated)
         def size_checked(
@@ -1172,8 +1182,6 @@ def _handler(command: str) -> websocket_api.WebSocketCommandHandler:
             admin_decorated(hass, connection, msg)
 
         decorated = size_checked
-    elif command in MUTATION_COMMANDS:
-        decorated = websocket_api.require_admin(decorated)
     return websocket_api.websocket_command(schema)(decorated)
 
 
@@ -1581,7 +1589,7 @@ _METER_CONFIGURATION_SCHEMA = vol.Schema(
                             extra=vol.PREVENT_EXTRA,
                         )
                     ],
-                    vol.Length(min=1, max=8),
+                    vol.Length(min=1, max=MAX_VOLTAGE_REFERENCES),
                 ),
             },
             extra=vol.PREVENT_EXTRA,
@@ -1760,6 +1768,7 @@ def sanitize_payload(
     value: Any,
     *,
     allow_label_targets: bool = False,
+    allow_total_graph: bool = False,
     allow_transaction_change_keys: bool = False,
     allow_nested_transaction: bool = False,
     _depth: int = 0,
@@ -1820,6 +1829,7 @@ def sanitize_payload(
         return encoded.decode("utf-8", "ignore")
     if is_dataclass(value) and not isinstance(value, type):
         value = _dataclass_mapping(value)
+    max_bytes = _MAX_GRAPH_BYTES if allow_total_graph else 256 * 1024 if allow_label_targets else _MAX_PAYLOAD_BYTES
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for key, item in list(value.items())[:_MAX_ITEMS]:
@@ -1861,18 +1871,27 @@ def sanitize_payload(
                 result[key] = sanitize_payload(
                     item,
                     allow_label_targets=allow_label_targets,
+                    allow_total_graph=allow_total_graph and (
+                        _depth == 0 and key == "graph"
+                        or _depth == 1 and key in {"ordered_nodes", "independent_overlap_warnings"}
+                    ),
                     allow_transaction_change_keys=allow_nested_transaction and _depth == 0 and key == "transaction",
                     _depth=_depth + 1,
                     _field=key,
                 )
-        _check_payload_size(result, max_bytes=256 * 1024 if allow_label_targets else _MAX_PAYLOAD_BYTES)
+        _check_payload_size(result, max_bytes=max_bytes)
         return result
     if isinstance(value, tuple | list | set | frozenset):
+        limit = _MAX_ITEMS
+        if allow_total_graph and _depth == 2 and _field == "independent_overlap_warnings":
+            limit = _MAX_OVERLAP_PAIRS
+        elif allow_label_targets and _depth == 1 and _field in {"changes", "skipped", "results"}:
+            limit = 42 * 10
         list_result = [
             sanitize_payload(item, _depth=_depth + 1, _field=_field)
-            for item in list(value)[:(42 * 10 if allow_label_targets and _depth == 1 and _field in {"changes", "skipped", "results"} else _MAX_ITEMS)]
+            for item in list(value)[:limit]
         ]
-        _check_payload_size(list_result, max_bytes=256 * 1024 if allow_label_targets else _MAX_PAYLOAD_BYTES)
+        _check_payload_size(list_result, max_bytes=max_bytes)
         return list_result
     return "<redacted>"
 
@@ -1979,6 +1998,8 @@ def _send_safe_error(
         code, message = "device_busy", "The selected meter is busy"
     elif isinstance(error, CalibrationStabilityError):
         code, message = "calibration_unstable", "Keep the load steady and check stability again"
+    elif isinstance(error, InterruptedGainRecoveryError):
+        code, message = "interrupted_gain_recovery", "Repeat gain calibration on the affected meter groups before finishing."
     elif isinstance(error, ValueError | vol.Invalid):
         code, message = "invalid_request", "The request is invalid"
     else:
