@@ -17,5 +17,5 @@
     "aioesphomeapi>=45.6.1,<47.0.0"
   ],
   "single_config_entry": true,
-  "version": "0.3.8"
+  "version": "0.3.9"
 }
