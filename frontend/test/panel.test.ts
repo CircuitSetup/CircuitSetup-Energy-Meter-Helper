@@ -380,7 +380,8 @@ describe("explicit totals adoption and migration transactions", () => {
     const confirmation = panel.shadowRoot!.querySelector<HTMLInputElement>('[aria-label="I reviewed used/unused channels and circuit roles"]')!;
     expect(proceed.disabled).toBe(true);
     expect(confirmation.compareDocumentPosition(proceed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(text(panel)).toContain("Review and confirm used/unused channels and circuit roles to enable Continue.");
+    expect(confirmation.closest("label")?.textContent?.trim()).toBe("I reviewed used/unused channels and circuit roles");
+    expect(text(panel)).not.toContain("Review and confirm used/unused channels and circuit roles to enable Continue.");
     confirmation.click(); await tick(); await panel.updateComplete;
     expect(proceed.disabled).toBe(false);
     expect(text(panel)).not.toContain("Review and confirm used/unused channels and circuit roles to enable Continue.");
@@ -1595,7 +1596,7 @@ describe("CircuitSetup panel", () => {
     (panel as unknown as { showInventory: (value: CtInventory) => void }).showInventory(configuration as unknown as CtInventory);
     await panel.updateComplete;
     const row = panel.shadowRoot?.querySelector('[data-ct-row][aria-label="CT1"]');
-    expect(row?.querySelector('[aria-label="CT1 used"]')).not.toBeNull();
+    expect(row?.querySelector('[aria-label="CT1 active"]')).not.toBeNull();
     expect(row?.querySelector('[aria-label="CT1 role"]')).not.toBeNull();
     expect(row?.querySelector('[data-voltage-reference]')?.textContent).toContain("Main");
     expect(panel.shadowRoot?.querySelector('select[aria-label="CT1 voltage reference"]')).toBeNull();
@@ -1611,7 +1612,7 @@ describe("CircuitSetup panel", () => {
     await panel.updateComplete;
     expect((panel as unknown as { meterConfiguration: typeof configuration }).meterConfiguration.configuration.channels[0]?.role).toBe("solar");
 
-    panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="CT1 used"]')?.click();
+    panel.shadowRoot?.querySelector<HTMLInputElement>('[aria-label="CT1 active"]')?.click();
     await panel.updateComplete;
     expect((panel as unknown as { meterConfiguration: typeof configuration }).meterConfiguration.configuration.channels[0]).toMatchObject({ enabled: false, role: "unused" });
   });
@@ -2833,6 +2834,10 @@ describe("CircuitSetup panel", () => {
     expect(state.meterConfiguration.configuration.channels[0]?.model_id).toBe("model");
     expect(state.meterConfiguration.configuration.channels.slice(1)).toEqual(original.channels.slice(1));
     expect(state.meterConfiguration.configuration.default_totals).toEqual(original.default_totals);
+    state.updateDraft(1, { name: "Main A", multiplier: 1, burdenAcknowledged: true });
+    state.updateDraft(1, { preserveExistingGain: true, expanded: true });
+    expect(state.meterConfiguration.configuration.channels[0]).toEqual({ ...original.channels[0], name: "Main A" });
+    expect(state.drafts.get(1)).toMatchObject({ name: "Main A", modelId: "custom", customGainCt: 20894, multiplier: 2, expanded: true });
   });
 
   it("identifies blank CT models before submitting a configuration review", async () => {

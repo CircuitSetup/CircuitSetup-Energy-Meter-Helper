@@ -1720,15 +1720,17 @@ export class CircuitSetupPanel extends LitElement {
     }
     const current = this.drafts.get(channel);
     if (!current) return;
-    this.drafts = new Map(this.drafts).set(channel, { ...current, ...patch });
+    const original = patch.preserveExistingGain && this.originalDrafts.get(channel);
+    const draft = original
+      ? { ...original, name: current.name, technicalExpanded: current.technicalExpanded ?? false, ...patch }
+      : { ...current, ...patch };
+    this.drafts = new Map(this.drafts).set(channel, draft);
     if (Object.keys(patch).every((key) => key === "expanded" || key === "technicalExpanded")) return this.requestUpdate();
     if (this.meterConfiguration && !this.labelOnly) {
-      const draft = { ...current, ...patch };
-      if (draft.preserveExistingGain && this.meterConfiguration.configuration.channels
-        .find((item) => item.channel === channel)?.name === draft.name) return this.requestUpdate();
+      const saved = this.sourceMeterConfiguration?.meter.configuration.channels[channel - 1];
       this.updateCircuitConfiguration({ ...this.meterConfiguration.configuration,
         channels: this.meterConfiguration.configuration.channels.map((item) => item.channel === channel ? draft.preserveExistingGain
-          ? { ...item, name: draft.name } : {
+          ? { ...(saved ?? item), name: draft.name, enabled: item.enabled, role: item.role, voltage_reference_id: item.voltage_reference_id } : {
           ...item, name: draft.name, model_id: draft.modelId,
           reporting_multiplier: draft.multiplier,
           custom_gain_ct: draft.modelId === "custom" ? draft.customGainCt ?? null : null,
@@ -3380,7 +3382,7 @@ export class CircuitSetupPanel extends LitElement {
       drafts: this.visibleDrafts(),
       actionLabel: this.labelOnly && this.labelEdits.size ? this.meterConfiguration ? "Review Home Assistant names" : "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
       busyLabel: this.labelOnly ? "Checking Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
-      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
+      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles on Circuits & CTs." : "",
       labelOnly: this.labelOnly,
       busy: this.pendingAction === "session",
       configuration: this.labelOnly ? null : this.meterConfiguration?.configuration ?? null,
@@ -3403,9 +3405,7 @@ export class CircuitSetupPanel extends LitElement {
         && this.sourceMeterConfiguration?.meter.source_sha256 === this.meterConfiguration?.source_sha256
         ? this.sourceMeterConfiguration?.meter.configuration ?? null : null,
       reviewRequirements: this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === "manage_with_helper" && !this.labelOnly ? html`
-        ${!this.legacyCircuitSemanticsConfirmed ? html`<p class="info-band" role="status">Review and confirm used/unused channels and circuit roles to enable Continue.</p>` : nothing}
-        <label class="check-row legacy-semantics"><input type="checkbox" aria-label="I reviewed used/unused channels and circuit roles" .checked=${this.legacyCircuitSemanticsConfirmed} @change=${(event: Event) => { this.legacyCircuitSemanticsConfirmed = (event.target as HTMLInputElement).checked; if (this.legacyCircuitSemanticsConfirmed && this.meterConfiguration) this.updateCircuitConfiguration(this.meterConfiguration.configuration); else this.requestUpdate(); }} />I reviewed used/unused channels and circuit roles.</label>
-        ${this.meterConfiguration?.warnings.includes("legacy_generic_totals_unmanaged") ? html`<p class="warning-band" role="status">Existing generic totals are unmanaged and stay unchanged unless reviewed migration replaces them.</p>` : nothing}` : nothing }, { setBoard: (board) => { this.board = board; this.requestUpdate(); },
+        <label class="check-row legacy-semantics"><input type="checkbox" aria-label="I reviewed used/unused channels and circuit roles" .checked=${this.legacyCircuitSemanticsConfirmed} @change=${(event: Event) => { this.legacyCircuitSemanticsConfirmed = (event.target as HTMLInputElement).checked; if (this.legacyCircuitSemanticsConfirmed && this.meterConfiguration) this.updateCircuitConfiguration(this.meterConfiguration.configuration); else this.requestUpdate(); }} />I reviewed used/unused channels and circuit roles</label>` : nothing }, { setBoard: (board) => { this.board = board; this.requestUpdate(); },
       editorSearch: value => this.changeSearch(value),
       toggleSelection: channel => {
         if (!this.selectedChannels.delete(channel)) this.selectedChannels.add(channel);

@@ -18,6 +18,17 @@ const coverageLabel = (leaves: number[]) => {
     ? `CT${sorted[0]}–CT${sorted.at(-1)}` : sorted.map((channel) => `CT${channel}`).join(", ");
 };
 
+export function aggregateDraftProblem(aggregate: CircuitAggregate): string {
+  if (!aggregate.name.trim()) return "Enter a total name.";
+  const { sources, measurement_method: method } = aggregate;
+  if (!sources.length) return "Select at least one source.";
+  const channels = sources.filter(source => source.kind === "channel").length;
+  if (channels && channels !== sources.length) return "Choose either CTs or totals as sources.";
+  if (method === "direct") return "";
+  if (method === "two_ct_sum") return channels === 2 ? "" : "Select exactly two CTs.";
+  return channels === 1 ? "" : "Select exactly one CT.";
+}
+
 export function advancedTotalsEditor(
   configuration: MeterConfigurationRequest, drafts: Map<number, CtDraft>,
   update: (configuration: MeterConfigurationRequest) => void, writable: boolean,
@@ -100,10 +111,8 @@ export function advancedTotalsEditor(
       let parent = "", problem = "", leaves: number[] = [], overlaps = false;
       try {
         parent = parentOf(aggregate.aggregate_id) ?? "";
-        if (!aggregate.sources.length) throw new Error("Incomplete total: select at least one source.");
-        const channels = aggregate.sources.filter((source) => source.kind === "channel");
-        const needed = aggregate.measurement_method === "direct" ? null : aggregate.measurement_method === "two_ct_sum" ? 2 : 1;
-        if (channels.length && channels.length !== aggregate.sources.length || needed !== null && (channels.length !== needed || channels.length !== aggregate.sources.length)) throw new Error("Incomplete total: check the measurement method and source class.");
+        const issue = aggregateDraftProblem(aggregate);
+        if (issue) throw new Error(`Incomplete total. ${issue}`);
         if (fresh) {
           leaves = sourceLeaves(aggregate.sources, available, configuration.aggregates, [aggregate.aggregate_id]);
           validateAddition(aggregate, configuration.aggregates);

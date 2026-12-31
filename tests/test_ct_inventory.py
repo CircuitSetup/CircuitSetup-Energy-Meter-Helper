@@ -1,5 +1,7 @@
 """Tests for topology-bounded CT channel inventory."""
 
+from dataclasses import replace
+
 import pytest
 
 from custom_components.circuitsetup_energy_meter_helper.config_document import (
@@ -68,10 +70,14 @@ def test_inventory_requires_every_active_name_and_gain_and_verifies_storage() ->
     assert first.display_label == "Kitchen mains"
     assert len(inventory.channels) == 6
 
+    custom = replace(stored, model_id="custom")
+    assert CTInventory.from_document(
+        _document(), _topology(), CTPresetCatalog.load(), "a" * 64, (custom,)
+    ).channels[0].selected_model_id == "custom"
     diverged = CTInventory.from_document(
-        _document(), _topology(), CTPresetCatalog.load(), "b" * 64, (stored,)
+        _document(), _topology(), CTPresetCatalog.load(), "b" * 64, (custom,)
     ).channels[0]
-    assert diverged.selected_model_id is None
+    assert diverged.selected_model_id == "sct_006_20a_25ma"
     assert not diverged.selection_verified_against_config
     assert diverged.display_label == "Kitchen mains"
 
@@ -89,6 +95,23 @@ def test_inventory_requires_every_active_name_and_gain_and_verifies_storage() ->
             CTPresetCatalog.load(),
             "a" * 64,
         )
+
+
+def test_unverified_models_follow_only_unique_current_gain_matches() -> None:
+    content = _document().content.replace("current_cal_ct1: 11143", "current_cal_ct1: 20894")
+    content = content.replace("current_cal_ct2: 11143", "current_cal_ct2: 27518")
+    stored = tuple(
+        StoredCTSelection(channel, "sct_006_20a_25ma", None, 11143, 1, "a" * 64)
+        for channel in (1, 2)
+    )
+    first, second = CTInventory.from_document(
+        ESPHomeConfigDocument.parse(content), _topology(), CTPresetCatalog.load(),
+        "a" * 64, stored, {1: 2},
+    ).channels[:2]
+    assert first.selected_model_id == "sct_016_120a_40ma"
+    assert second.selected_model_id is None
+    assert not first.selection_verified_against_config
+    assert not second.selection_verified_against_config
 
 
 def test_inventory_rejects_esphome_object_id_collisions_and_warns_for_unscaled_range() -> (

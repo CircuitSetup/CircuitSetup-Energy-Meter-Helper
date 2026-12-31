@@ -678,6 +678,83 @@ for (const name of ["main-only", "one-addon"] as const) test(`totals defaults an
   expect((await fixture.state()).proposed_content).toContain("internal: true");
 });
 
+test("expanded circuits keep one name and distinguish activation from selection", async ({ page }, info) => {
+  const fixture = await totalsFixture(page, "source-only");
+  await openEntry(page, fixture.url);
+  await page.getByRole("button", { name: "Review and manage with helper" }).click();
+  await page.getByLabel("Confirm electrical profile").check();
+  await page.locator('[data-action="continue-meter-settings"]').click();
+  await editCircuit(page, 3);
+  const row = page.locator('[data-ct-row][aria-label="CT3"]');
+  await expect(page.getByRole("textbox", { name: /^CT3 .*name$/ })).toHaveCount(1);
+  await expect(row.getByText("Active", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("CT3 model", { exact: true })).toHaveValue("sct_006_20a_25ma");
+  await expect(page.locator(".circuit-expanded:visible").getByText(/Gain matches SCT-006/)).toBeVisible();
+  const active = page.getByRole("checkbox", { name: "CT3 active", exact: true });
+  await active.uncheck();
+  await expect(page.getByLabel("CT3 role")).toBeDisabled();
+  await expect(page.getByLabel("Select CT3", { exact: true })).not.toBeChecked();
+  await active.check();
+  await expect(page.getByLabel("CT3 role")).toBeEnabled();
+  const details = page.locator(".circuit-expanded:visible summary");
+  const arrow = () => details.evaluate(el => getComputedStyle(el, "::before").transform);
+  const closed = await arrow();
+  await details.click();
+  await expect.poll(arrow).not.toBe(closed);
+  await details.click();
+  const totals = page.getByRole("button", { name: "Configure totals" });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(active).toBeVisible();
+    expect(await totals.evaluate(el => el.getBoundingClientRect().left - el.parentElement!.getBoundingClientRect().left)).toBeLessThan(2);
+    await row.evaluate(el => el.scrollIntoView({ block: "center" }));
+    await page.screenshot({ path: info.outputPath(`expanded-${width}.png`) });
+  }
+});
+
+test("reviews a two-pole edit after fixing an unfinished total and confirming legacy roles", async ({ page }) => {
+  const fixture = await totalsFixture(page, "source-only");
+  await openEntry(page, fixture.url);
+  await page.getByRole("button", { name: "Review and manage with helper" }).click();
+  await page.getByLabel("Confirm electrical profile").check();
+  await page.locator('[data-action="continue-meter-settings"]').click();
+  await editCircuit(page, 3);
+  const role = page.getByLabel("CT3 role", { exact: true });
+  await role.selectOption("two_pole");
+  const keepGain = page.getByLabel("CT3 keep existing gain", { exact: true });
+  const model = page.getByLabel("CT3 model", { exact: true });
+  await keepGain.uncheck();
+  await model.selectOption("sct_016_120a_40ma");
+  await editCircuit(page, 3);
+  await keepGain.check();
+  await expect(model).toHaveValue("sct_006_20a_25ma");
+  await expect(page.getByLabel("CT3 multiplier", { exact: true })).toHaveValue("1");
+  await expect(role).toHaveValue("two_pole");
+  await showTotals(page);
+  await page.getByRole("button", { name: "Adopt managed totals" }).click();
+  await page.getByRole("button", { name: "Add whole home total" }).click();
+  await showCircuitEditor(page);
+  const review = page.getByRole("button", { name: "Review configuration changes" });
+  const status = page.locator(".editor-validation");
+  await expect(review).toBeDisabled();
+  await expect(status).toContainText(/Whole home total 1.*source/i);
+  await page.getByRole("button", { name: "Fix total" }).click();
+  await expect(page.getByLabel("aggregate-1 aggregate name")).toBeFocused();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("group", { name: "Whole home total 1 aggregate" }).getByRole("button", { name: "Delete total" }).click();
+  await showCircuitEditor(page);
+  await expect(status.getByLabel("I reviewed used/unused channels and circuit roles")).toBeInViewport();
+  await expect(status.getByLabel("I reviewed used/unused channels and circuit roles")).not.toBeChecked();
+  await expect(review).toBeDisabled();
+  await page.getByLabel("I reviewed used/unused channels and circuit roles").check();
+  await showTotals(page);
+  await showCircuitEditor(page);
+  await expect(role).toHaveValue("two_pole");
+  await expect(review).toBeEnabled();
+  await review.click();
+  await expect(page.locator(".review-changes")).toContainText(/CT3 role.*two pole/i);
+});
+
 test("CT names suggest a two-pole total only after both legs are identified", async ({ page }) => {
   const fixture = await totalsFixture(page, "main-only");
   await openInventory(page, fixture.url);

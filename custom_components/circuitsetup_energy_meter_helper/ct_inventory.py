@@ -100,18 +100,16 @@ class CTInventory:
             if not math.isfinite(multiplier) or multiplier <= 0:
                 raise ValueError(f"invalid reporting multiplier for CT{channel}")
             stored = stored_by_channel.get(channel)
-            if stored is None:
-                verified = False
-                selected_model_id = catalog.infer_model(raw_gain, multiplier)
-                display_label = None
-            else:
-                verified = (
-                    stored.config_sha256 == config_sha256
-                    and stored.raw_gain_ct == raw_gain
-                    and stored.reporting_multiplier == multiplier
-                )
-                selected_model_id = stored.model_id if verified else None
-                display_label = stored.display_label
+            verified = (
+                stored is not None
+                and stored.config_sha256 == config_sha256
+                and stored.raw_gain_ct == raw_gain
+                and stored.reporting_multiplier == multiplier
+            )
+            selected_model_id = (
+                stored.model_id if stored is not None and verified
+                else catalog.infer_model(raw_gain, multiplier)
+            )
             channels.append(
                 CTChannelConfig(
                     channel,
@@ -121,8 +119,8 @@ class CTInventory:
                     selected_model_id,
                     verified,
                     channel_address(channel, topology),
-                display_label,
-                stored is not None,
+                    stored.display_label if stored else None,
+                    stored is not None,
                 )
             )
         _reject_object_id_collisions(channels)
