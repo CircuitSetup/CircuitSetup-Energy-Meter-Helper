@@ -8106,8 +8106,8 @@ class CircuitSetupPanel extends i$2 {
     if (this.step === "ct" && this.navigationBusy()) return;
     if (this.labelOnly) {
       if (patch.name === void 0) return;
-      const original = this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory?.channels[channel - 1]?.name;
-      if (patch.name === original) this.labelEdits.delete(channel);
+      const original2 = this.savedLabels.get(channel) ?? this.originalDrafts.get(channel)?.name ?? this.inventory?.channels[channel - 1]?.name;
+      if (patch.name === original2) this.labelEdits.delete(channel);
       else this.labelEdits.set(channel, patch.name);
       this.saveDraft();
       this.requestUpdate();
@@ -8115,14 +8115,15 @@ class CircuitSetupPanel extends i$2 {
     }
     const current = this.drafts.get(channel);
     if (!current) return;
-    this.drafts = new Map(this.drafts).set(channel, { ...current, ...patch });
+    const original = patch.preserveExistingGain && this.originalDrafts.get(channel);
+    const draft = original ? { ...original, name: current.name, technicalExpanded: current.technicalExpanded ?? false, ...patch } : { ...current, ...patch };
+    this.drafts = new Map(this.drafts).set(channel, draft);
     if (Object.keys(patch).every((key) => key === "expanded" || key === "technicalExpanded")) return this.requestUpdate();
     if (this.meterConfiguration && !this.labelOnly) {
-      const draft = { ...current, ...patch };
-      if (draft.preserveExistingGain && this.meterConfiguration.configuration.channels.find((item) => item.channel === channel)?.name === draft.name) return this.requestUpdate();
+      const saved = this.sourceMeterConfiguration?.meter.configuration.channels[channel - 1];
       this.updateCircuitConfiguration({
         ...this.meterConfiguration.configuration,
-        channels: this.meterConfiguration.configuration.channels.map((item) => item.channel === channel ? draft.preserveExistingGain ? { ...item, name: draft.name } : {
+        channels: this.meterConfiguration.configuration.channels.map((item) => item.channel === channel ? draft.preserveExistingGain ? { ...saved ?? item, name: draft.name, enabled: item.enabled, role: item.role, voltage_reference_id: item.voltage_reference_id } : {
           ...item,
           name: draft.name,
           model_id: draft.modelId,

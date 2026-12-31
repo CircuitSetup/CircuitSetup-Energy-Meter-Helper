@@ -2834,6 +2834,10 @@ describe("CircuitSetup panel", () => {
     expect(state.meterConfiguration.configuration.channels[0]?.model_id).toBe("model");
     expect(state.meterConfiguration.configuration.channels.slice(1)).toEqual(original.channels.slice(1));
     expect(state.meterConfiguration.configuration.default_totals).toEqual(original.default_totals);
+    state.updateDraft(1, { name: "Main A", multiplier: 1, burdenAcknowledged: true });
+    state.updateDraft(1, { preserveExistingGain: true, expanded: true });
+    expect(state.meterConfiguration.configuration.channels[0]).toEqual({ ...original.channels[0], name: "Main A" });
+    expect(state.drafts.get(1)).toMatchObject({ name: "Main A", modelId: "custom", customGainCt: 20894, multiplier: 2, expanded: true });
   });
 
   it("identifies blank CT models before submitting a configuration review", async () => {

@@ -721,6 +721,15 @@ test("reviews a two-pole edit after fixing an unfinished total and confirming le
   await editCircuit(page, 3);
   const role = page.getByLabel("CT3 role", { exact: true });
   await role.selectOption("two_pole");
+  const keepGain = page.getByLabel("CT3 keep existing gain", { exact: true });
+  const model = page.getByLabel("CT3 model", { exact: true });
+  await keepGain.uncheck();
+  await model.selectOption("sct_016_120a_40ma");
+  await editCircuit(page, 3);
+  await keepGain.check();
+  await expect(model).toHaveValue("sct_006_20a_25ma");
+  await expect(page.getByLabel("CT3 multiplier", { exact: true })).toHaveValue("1");
+  await expect(role).toHaveValue("two_pole");
   await showTotals(page);
   await page.getByRole("button", { name: "Adopt managed totals" }).click();
   await page.getByRole("button", { name: "Add whole home total" }).click();

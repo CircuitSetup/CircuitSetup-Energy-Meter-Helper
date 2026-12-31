@@ -1720,15 +1720,17 @@ export class CircuitSetupPanel extends LitElement {
     }
     const current = this.drafts.get(channel);
     if (!current) return;
-    this.drafts = new Map(this.drafts).set(channel, { ...current, ...patch });
+    const original = patch.preserveExistingGain && this.originalDrafts.get(channel);
+    const draft = original
+      ? { ...original, name: current.name, technicalExpanded: current.technicalExpanded ?? false, ...patch }
+      : { ...current, ...patch };
+    this.drafts = new Map(this.drafts).set(channel, draft);
     if (Object.keys(patch).every((key) => key === "expanded" || key === "technicalExpanded")) return this.requestUpdate();
     if (this.meterConfiguration && !this.labelOnly) {
-      const draft = { ...current, ...patch };
-      if (draft.preserveExistingGain && this.meterConfiguration.configuration.channels
-        .find((item) => item.channel === channel)?.name === draft.name) return this.requestUpdate();
+      const saved = this.sourceMeterConfiguration?.meter.configuration.channels[channel - 1];
       this.updateCircuitConfiguration({ ...this.meterConfiguration.configuration,
         channels: this.meterConfiguration.configuration.channels.map((item) => item.channel === channel ? draft.preserveExistingGain
-          ? { ...item, name: draft.name } : {
+          ? { ...(saved ?? item), name: draft.name, enabled: item.enabled, role: item.role, voltage_reference_id: item.voltage_reference_id } : {
           ...item, name: draft.name, model_id: draft.modelId,
           reporting_multiplier: draft.multiplier,
           custom_gain_ct: draft.modelId === "custom" ? draft.customGainCt ?? null : null,
