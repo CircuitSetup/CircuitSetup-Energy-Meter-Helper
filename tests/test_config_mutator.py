@@ -679,6 +679,21 @@ def test_named_pair_suggestions_preserve_roles_and_only_write_selected_totals(en
     assert [item.role for item in recovered.configuration.channels] == [item.role for item in requested.channels]
     assert recovered.automatic_candidates == candidates
 
+    # A role-only edit leaves the original automatic totals block in place.
+    edited = replace(recovered.configuration, channels=tuple(
+        replace(channel, role=CircuitRole.TWO_POLE) if channel.channel == 1 else channel
+        for channel in recovered.configuration.channels
+    ))
+    recovered.validate_totals_change(edited)
+    assert build_meter_configuration_mutation(saved, topology, recovered, edited).proposed_content == content
+    stored = StoredMeterConfiguration(saved.sha256, edited.meter, edited.channels,
+        edited.default_totals, edited.automatic_totals, edited.aggregates,
+        edited.power_quality, edited.status_fields, totals_managed=False)
+    reopened = _inventory(saved, topology, stored=stored)
+    assert reopened.configuration.channels[0].role is CircuitRole.TWO_POLE
+    assert reopened.automatic_totals == recovered.automatic_totals
+    assert not reopened.totals_managed
+
 
 def test_legacy_two_pole_total_keeps_existing_sensor_ids() -> None:
     from custom_components.circuitsetup_energy_meter_helper.meter_configuration import (

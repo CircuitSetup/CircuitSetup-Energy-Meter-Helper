@@ -342,6 +342,15 @@ class MeterConfigurationInventory:
         )
         aggregates = tuple(item for item in aggregates if item not in automatic_aggregates)
         configuration = replace(configuration, aggregates=aggregates)
+        # A role-only edit can leave older roles in the unadopted totals block.
+        if (
+            semantic_source == "helper_managed"
+            and not totals_managed
+            and configuration.channels != before_metadata.channels
+        ):
+            saved_roles = replace(configuration, channels=before_metadata.channels)
+            if set(automatic_total_candidates(saved_roles)) == set(automatic_total_candidates(configuration)):
+                configuration = saved_roles
         try:
             validate_meter_configuration(
                 configuration,
