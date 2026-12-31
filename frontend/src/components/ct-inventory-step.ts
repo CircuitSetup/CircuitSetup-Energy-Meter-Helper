@@ -15,7 +15,7 @@ import { derivedParentId, reparentAggregate } from "../total-graph";
 import { moveTab } from "./tab-keyboard";
 import { defaultTotalsSection } from "./default-totals-section";
 import { automaticTotalsSection } from "./automatic-totals-section";
-import { advancedTotalsEditor } from "./advanced-totals-editor";
+import { advancedTotalsEditor, aggregateDraftProblem } from "./advanced-totals-editor";
 import { totalsMigrationReview } from "./totals-migration-review";
 
 export interface CtDraft {
@@ -122,6 +122,15 @@ export interface CtInventoryActions {
   disableChannel?: (channel: number) => void;
 }
 
+async function focusTotal(root: ParentNode, id: string): Promise<void> {
+  await Promise.resolve();
+  const input = root.querySelector<HTMLInputElement>(`[aria-label="${id} aggregate name"]`);
+  const details = input?.closest("details");
+  if (details) details.open = true;
+  input?.focus();
+  input?.scrollIntoView?.({ block: "center" });
+}
+
 export function ctInventoryStep(
   data: CtInventoryData,
   actions: CtInventoryActions,
@@ -191,6 +200,29 @@ export function ctInventoryStep(
         item.channel === channel ? { ...item, ...patch } : item,
       ),
     });
+  const ctIssue = ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration);
+  const incomplete = !labelOnly && configuration?.aggregates.find(aggregateDraftProblem);
+  const validDrafts = draftsAreValid(inventory, drafts, labelOnly, existingConfiguration);
+  const canReview = !busy && continueAllowed && !incomplete && validDrafts;
+  const reviewStatus = (ready: string) => {
+    if (ctIssue) return ctIssue;
+    if (incomplete) {
+      return html`<strong>${incomplete.name.trim() || incomplete.aggregate_id}</strong> · ${aggregateDraftProblem(incomplete)}
+        <button class="secondary" @click=${(event: Event) => {
+          const root = (event.currentTarget as HTMLElement).getRootNode() as ParentNode;
+          if (!data.totalsOnly) actions.openTotals?.();
+          void focusTotal(root, incomplete.aggregate_id);
+        }}>Fix total</button>`;
+    }
+    if (data.editor?.validationState === "failed") {
+      return html`${data.editor.validationError || "Validation failed."}
+        <button class="secondary" @click=${actions.retryValidation}>Retry validation</button>`;
+    }
+    if (data.editor?.validationState === "pending" || (!labelOnly && nativeGraphState === "pending"))
+      return data.totalsOnly ? "Checking total formulas…" : "Checking draft…";
+    if (!continueAllowed) return blockedReason || "Resolve the configuration requirements before continuing.";
+    return ready;
+  };
   if (data.totalsOnly)
     return html`<section class="step-content totals-screen">
       <h2>Optional totals</h2>
@@ -214,7 +246,7 @@ export function ctInventoryStep(
             html`<button
               class="secondary"
               ?disabled=${!managedTotals || !configuration}
-              @click=${async (event: Event) => {
+              @click=${(event: Event) => {
                 if (!configuration || !managedTotals) return;
                 const root = (
                   event.currentTarget as HTMLElement
@@ -250,14 +282,7 @@ export function ctInventoryStep(
                     },
                   ],
                 });
-                await Promise.resolve();
-                const input = root.querySelector<HTMLInputElement>(
-                  `[aria-label="aggregate-${number} aggregate name"]`,
-                );
-                const details = input?.closest("details");
-                if (details) details.open = true;
-                input?.focus();
-                input?.scrollIntoView?.({ block: "center" });
+                void focusTotal(root, `aggregate-${number}`);
               }}
             >
               Add ${goal.toLowerCase()} total
@@ -270,34 +295,26 @@ export function ctInventoryStep(
       ${configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : nothing}
       <footer class="action-footer">
         <div class="totals-validation" role="status">
-          ${ctDraftBlockedReason(inventory, drafts, false, existingConfiguration) || (data.editor?.validationState === "failed" ? data.editor.validationError || "Total graph validation failed." : data.editor?.validationState === "pending" || nativeGraphState === "pending" ? "Checking total formulas…" : !continueAllowed ? blockedReason || "Complete the total sources and measurement method below before reviewing." : data.editor?.hasEdits ? "Draft changes are ready to review." : "Totals are optional. Return when finished.")}
+          ${reviewStatus(data.editor?.hasEdits ? "Draft changes are ready to review." : "Totals are optional. Return when finished.")}
         </div>
         ${
-          !draftsAreValid(inventory, drafts, false, existingConfiguration)
+          !validDrafts
             ? html`<button
                 class="secondary"
                 @click=${() => {
-                  const channel = Number(
-                    ctDraftBlockedReason(
-                      inventory,
-                      drafts,
-                      false,
-                      existingConfiguration,
-                    ).match(/^CT(\d+)/)?.[1],
-                  );
+                  const channel = Number(ctIssue.match(/^CT(\d+)/)?.[1]);
                   if (channel) actions.fixChannel?.(channel);
                 }}
               >
                 Fix
-                ${ctDraftBlockedReason(inventory, drafts, false, existingConfiguration).match(/^CT\d+/)?.[0] ?? "circuit"}
+                ${ctIssue.match(/^CT\d+/)?.[0] ?? "circuit"}
               </button>`
             : nothing
         }
-        ${data.editor?.validationState === "failed" ? html`<button class="secondary" @click=${actions.retryValidation}>Retry validation</button>` : nothing}
         <button class="secondary" @click=${back}>
           ${data.totalsFromHome ? "Back to meter" : "Back to circuits"}
         </button>
-        ${data.editor?.hasEdits ? html`<button class="primary" data-action="continue" ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, false, existingConfiguration)} @click=${review}>${busy ? busyLabel : "Review configuration changes"}</button>` : nothing}
+        ${data.editor?.hasEdits ? html`<button class="primary" data-action="continue" ?disabled=${!canReview} @click=${review}>${busy ? busyLabel : "Review configuration changes"}</button>` : nothing}
       </footer>
     </section>`;
   return html`
@@ -863,46 +880,35 @@ export function ctInventoryStep(
           : nothing
       }
       ${reviewRequirements}
-      ${!continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration) ? html`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || "Resolve the configuration requirements above before continuing."}</p>` : nothing}
+      ${!continueAllowed || !validDrafts ? html`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctIssue || "Resolve the configuration requirements above before continuing."}</p>` : nothing}
       ${skip && existingConfiguration && !labelOnly ? html`<p>Continue with saved meter settings to leave draft configuration changes unapplied.</p>` : nothing}
       <footer class="action-footer offset-footer">
         ${
           data.editor
             ? html`<div class="editor-validation" role="status">
-                  ${ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || (data.editor.validationState === "pending" ? "Checking draft…" : data.editor.validationState === "failed" ? html`${data.editor.validationError || "Validation failed."}<button @click=${actions.retryValidation}>Retry validation</button>` : ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || `${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
+                  ${reviewStatus(`${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
                 </div>
                 ${
-                  !draftsAreValid(
-                    inventory,
-                    drafts,
-                    labelOnly,
-                    existingConfiguration,
-                  )
+                  !validDrafts
                     ? html`<button
                         class="secondary"
                         @click=${() => {
-                          const issue = ctDraftBlockedReason(
-                            inventory,
-                            drafts,
-                            labelOnly,
-                            existingConfiguration,
-                          );
-                          const channel = Number(issue.match(/^CT(\d+)/)?.[1]);
+                          const channel = Number(ctIssue.match(/^CT(\d+)/)?.[1]);
                           if (channel)
                             actions.fixChannel?.(
                               channel,
-                              issue.includes("name")
+                              ctIssue.includes("name")
                                 ? "name"
-                                : issue.includes("custom gain")
+                                : ctIssue.includes("custom gain")
                                   ? "custom gain"
-                                  : issue.includes("burden")
+                                  : ctIssue.includes("burden")
                                     ? "burden output acknowledgement"
                                     : "model",
                             );
                         }}
                       >
                         Fix
-                        ${ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration).match(/^CT\d+/)?.[0] ?? "first issue"}
+                        ${ctIssue.match(/^CT\d+/)?.[0] ?? "first issue"}
                       </button>`
                     : nothing
                 }`
@@ -914,7 +920,7 @@ export function ctInventoryStep(
         <button
           class="primary"
           data-action="continue"
-          ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration)}
+          ?disabled=${!canReview}
           @click=${review}
         >
           ${busy ? html`<span class="loading-spinner" aria-hidden="true"></span>${busyLabel}` : actionLabel}
@@ -1044,25 +1050,14 @@ export function circuitConfigurationIsValid(
       if (
         !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(aggregate.aggregate_id) ||
         ids.has(aggregate.aggregate_id) ||
-        !aggregate.name.trim() ||
-        !aggregate.sources.length ||
+        aggregateDraftProblem(aggregate) ||
         new Set(aggregate.sources.map((source) => JSON.stringify(source)))
           .size !== aggregate.sources.length
       )
         return false;
       ids.add(aggregate.aggregate_id);
-      const needed =
-        aggregate.measurement_method === "two_ct_sum"
-          ? 2
-          : aggregate.measurement_method === "direct"
-            ? undefined
-            : 1;
       const channels = channelSources(aggregate);
       if (
-        (channels.length && channels.length !== aggregate.sources.length) ||
-        (needed !== undefined &&
-          (channels.length !== needed ||
-            channels.length !== aggregate.sources.length)) ||
         (aggregate.energy_mode === "none" && aggregate.outputs.kwh) ||
         channels.some(
           (channel) =>

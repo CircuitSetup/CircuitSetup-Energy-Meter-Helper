@@ -3514,6 +3514,16 @@ const coverageLabel = (leaves) => {
   const sorted = [...new Set(leaves)].sort((a2, b2) => a2 - b2);
   return sorted.length > 1 && sorted.at(-1) - sorted[0] === sorted.length - 1 ? `CT${sorted[0]}–CT${sorted.at(-1)}` : sorted.map((channel) => `CT${channel}`).join(", ");
 };
+function aggregateDraftProblem(aggregate) {
+  if (!aggregate.name.trim()) return "Enter a total name.";
+  const { sources, measurement_method: method } = aggregate;
+  if (!sources.length) return "Select at least one source.";
+  const channels = sources.filter((source) => source.kind === "channel").length;
+  if (channels && channels !== sources.length) return "Choose either CTs or totals as sources.";
+  if (method === "direct") return "";
+  if (method === "two_ct_sum") return channels === 2 ? "" : "Select exactly two CTs.";
+  return channels === 1 ? "" : "Select exactly one CT.";
+}
 function advancedTotalsEditor(configuration, drafts, update, writable, reason, totals, preview = null, fresh = true, automaticSourcesFresh = fresh, existingConfiguration = null) {
   const hasSolar = configuration.channels.some((channel) => channel.enabled && channel.role === "solar");
   const catalog = totals ?? {
@@ -3612,10 +3622,8 @@ function advancedTotalsEditor(configuration, drafts, update, writable, reason, t
     let parent = "", problem = "", leaves = [], overlaps = false;
     try {
       parent = parentOf(aggregate.aggregate_id) ?? "";
-      if (!aggregate.sources.length) throw new Error("Incomplete total: select at least one source.");
-      const channels = aggregate.sources.filter((source) => source.kind === "channel");
-      const needed = aggregate.measurement_method === "direct" ? null : aggregate.measurement_method === "two_ct_sum" ? 2 : 1;
-      if (channels.length && channels.length !== aggregate.sources.length || needed !== null && (channels.length !== needed || channels.length !== aggregate.sources.length)) throw new Error("Incomplete total: check the measurement method and source class.");
+      const issue = aggregateDraftProblem(aggregate);
+      if (issue) throw new Error(`Incomplete total. ${issue}`);
       if (fresh) {
         leaves = sourceLeaves(aggregate.sources, available, configuration.aggregates, [aggregate.aggregate_id]);
         validateAddition(aggregate, configuration.aggregates);
@@ -3791,6 +3799,14 @@ function recommendedReportingMultiplier(ratedCurrentA) {
   return ratedCurrentA <= 65.535 ? 1 : ratedCurrentA <= 131.07 ? 2 : ratedCurrentA <= 262.14 ? 4 : ratedCurrentA <= 524.28 ? 8 : null;
 }
 const resultingGain = (preset, multiplier, customGain) => (preset?.default_gain_ct ?? customGain) == null || !Number.isFinite(multiplier) || multiplier <= 0 ? null : Math.round((preset?.default_gain_ct ?? customGain) / multiplier);
+async function focusTotal(root, id2) {
+  await Promise.resolve();
+  const input = root.querySelector(`[aria-label="${id2} aggregate name"]`);
+  const details = input?.closest("details");
+  if (details) details.open = true;
+  input?.focus();
+  input?.scrollIntoView?.({ block: "center" });
+}
 function ctInventoryStep(data, actions) {
   const {
     inventory,
@@ -3846,6 +3862,29 @@ function ctInventoryStep(data, actions) {
       (item) => item.channel === channel ? { ...item, ...patch } : item
     )
   });
+  const ctIssue = ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration);
+  const incomplete = !labelOnly && configuration?.aggregates.find(aggregateDraftProblem);
+  const validDrafts = draftsAreValid(inventory, drafts, labelOnly, existingConfiguration);
+  const canReview = !busy && continueAllowed && !incomplete && validDrafts;
+  const reviewStatus = (ready) => {
+    if (ctIssue) return ctIssue;
+    if (incomplete) {
+      return b`<strong>${incomplete.name.trim() || incomplete.aggregate_id}</strong> · ${aggregateDraftProblem(incomplete)}
+        <button class="secondary" @click=${(event) => {
+        const root = event.currentTarget.getRootNode();
+        if (!data.totalsOnly) actions.openTotals?.();
+        void focusTotal(root, incomplete.aggregate_id);
+      }}>Fix total</button>`;
+    }
+    if (data.editor?.validationState === "failed") {
+      return b`${data.editor.validationError || "Validation failed."}
+        <button class="secondary" @click=${actions.retryValidation}>Retry validation</button>`;
+    }
+    if (data.editor?.validationState === "pending" || !labelOnly && nativeGraphState === "pending")
+      return data.totalsOnly ? "Checking total formulas…" : "Checking draft…";
+    if (!continueAllowed) return blockedReason || "Resolve the configuration requirements before continuing.";
+    return ready;
+  };
   if (data.totalsOnly)
     return b`<section class="step-content totals-screen">
       <h2>Optional totals</h2>
@@ -3866,7 +3905,7 @@ function ctInventoryStep(data, actions) {
       ([goal, role]) => b`<button
               class="secondary"
               ?disabled=${!managedTotals || !configuration}
-              @click=${async (event) => {
+              @click=${(event) => {
         if (!configuration || !managedTotals) return;
         const root = event.currentTarget.getRootNode();
         const ids = new Set(
@@ -3892,14 +3931,7 @@ function ctInventoryStep(data, actions) {
             }
           ]
         });
-        await Promise.resolve();
-        const input = root.querySelector(
-          `[aria-label="aggregate-${number2} aggregate name"]`
-        );
-        const details = input?.closest("details");
-        if (details) details.open = true;
-        input?.focus();
-        input?.scrollIntoView?.({ block: "center" });
+        void focusTotal(root, `aggregate-${number2}`);
       }}
             >
               Add ${goal.toLowerCase()} total
@@ -3912,30 +3944,22 @@ function ctInventoryStep(data, actions) {
       ${configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : A}
       <footer class="action-footer">
         <div class="totals-validation" role="status">
-          ${ctDraftBlockedReason(inventory, drafts, false, existingConfiguration) || (data.editor?.validationState === "failed" ? data.editor.validationError || "Total graph validation failed." : data.editor?.validationState === "pending" || nativeGraphState === "pending" ? "Checking total formulas…" : !continueAllowed ? blockedReason || "Complete the total sources and measurement method below before reviewing." : data.editor?.hasEdits ? "Draft changes are ready to review." : "Totals are optional. Return when finished.")}
+          ${reviewStatus(data.editor?.hasEdits ? "Draft changes are ready to review." : "Totals are optional. Return when finished.")}
         </div>
-        ${!draftsAreValid(inventory, drafts, false, existingConfiguration) ? b`<button
+        ${!validDrafts ? b`<button
                 class="secondary"
                 @click=${() => {
-      const channel = Number(
-        ctDraftBlockedReason(
-          inventory,
-          drafts,
-          false,
-          existingConfiguration
-        ).match(/^CT(\d+)/)?.[1]
-      );
+      const channel = Number(ctIssue.match(/^CT(\d+)/)?.[1]);
       if (channel) actions.fixChannel?.(channel);
     }}
               >
                 Fix
-                ${ctDraftBlockedReason(inventory, drafts, false, existingConfiguration).match(/^CT\d+/)?.[0] ?? "circuit"}
+                ${ctIssue.match(/^CT\d+/)?.[0] ?? "circuit"}
               </button>` : A}
-        ${data.editor?.validationState === "failed" ? b`<button class="secondary" @click=${actions.retryValidation}>Retry validation</button>` : A}
         <button class="secondary" @click=${back}>
           ${data.totalsFromHome ? "Back to meter" : "Back to circuits"}
         </button>
-        ${data.editor?.hasEdits ? b`<button class="primary" data-action="continue" ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, false, existingConfiguration)} @click=${review}>${busy ? busyLabel : "Review configuration changes"}</button>` : A}
+        ${data.editor?.hasEdits ? b`<button class="primary" data-action="continue" ?disabled=${!canReview} @click=${review}>${busy ? busyLabel : "Review configuration changes"}</button>` : A}
       </footer>
     </section>`;
   return b`
@@ -4418,36 +4442,25 @@ function ctInventoryStep(data, actions) {
               ${!labelOnly && configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : A}
             ` : A}
       ${reviewRequirements}
-      ${!continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration) ? b`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || "Resolve the configuration requirements above before continuing."}</p>` : A}
+      ${!continueAllowed || !validDrafts ? b`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctIssue || "Resolve the configuration requirements above before continuing."}</p>` : A}
       ${skip && existingConfiguration && !labelOnly ? b`<p>Continue with saved meter settings to leave draft configuration changes unapplied.</p>` : A}
       <footer class="action-footer offset-footer">
         ${data.editor ? b`<div class="editor-validation" role="status">
-                  ${ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || (data.editor.validationState === "pending" ? "Checking draft…" : data.editor.validationState === "failed" ? b`${data.editor.validationError || "Validation failed."}<button @click=${actions.retryValidation}>Retry validation</button>` : ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration) || `${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
+                  ${reviewStatus(`${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
                 </div>
-                ${!draftsAreValid(
-    inventory,
-    drafts,
-    labelOnly,
-    existingConfiguration
-  ) ? b`<button
+                ${!validDrafts ? b`<button
                         class="secondary"
                         @click=${() => {
-    const issue = ctDraftBlockedReason(
-      inventory,
-      drafts,
-      labelOnly,
-      existingConfiguration
-    );
-    const channel = Number(issue.match(/^CT(\d+)/)?.[1]);
+    const channel = Number(ctIssue.match(/^CT(\d+)/)?.[1]);
     if (channel)
       actions.fixChannel?.(
         channel,
-        issue.includes("name") ? "name" : issue.includes("custom gain") ? "custom gain" : issue.includes("burden") ? "burden output acknowledgement" : "model"
+        ctIssue.includes("name") ? "name" : ctIssue.includes("custom gain") ? "custom gain" : ctIssue.includes("burden") ? "burden output acknowledgement" : "model"
       );
   }}
                       >
                         Fix
-                        ${ctDraftBlockedReason(inventory, drafts, labelOnly, existingConfiguration).match(/^CT\d+/)?.[0] ?? "first issue"}
+                        ${ctIssue.match(/^CT\d+/)?.[0] ?? "first issue"}
                       </button>` : A}` : A}
         <button class="secondary" ?disabled=${busy} @click=${back}>Back</button>
         ${skip && existingConfiguration && !labelOnly ? b`<button class="secondary" data-action="skip-circuit-changes" ?disabled=${busy} @click=${skip}>Continue to calibration with saved settings</button>` : A}
@@ -4455,7 +4468,7 @@ function ctInventoryStep(data, actions) {
         <button
           class="primary"
           data-action="continue"
-          ?disabled=${busy || !continueAllowed || !draftsAreValid(inventory, drafts, labelOnly, existingConfiguration)}
+          ?disabled=${!canReview}
           @click=${review}
         >
           ${busy ? b`<span class="loading-spinner" aria-hidden="true"></span>${busyLabel}` : actionLabel}
@@ -4540,12 +4553,11 @@ function circuitConfigurationIsValid(configuration, ctCount) {
   const ids = /* @__PURE__ */ new Set();
   try {
     for (const aggregate of configuration.aggregates) {
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(aggregate.aggregate_id) || ids.has(aggregate.aggregate_id) || !aggregate.name.trim() || !aggregate.sources.length || new Set(aggregate.sources.map((source) => JSON.stringify(source))).size !== aggregate.sources.length)
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(aggregate.aggregate_id) || ids.has(aggregate.aggregate_id) || aggregateDraftProblem(aggregate) || new Set(aggregate.sources.map((source) => JSON.stringify(source))).size !== aggregate.sources.length)
         return false;
       ids.add(aggregate.aggregate_id);
-      const needed = aggregate.measurement_method === "two_ct_sum" ? 2 : aggregate.measurement_method === "direct" ? void 0 : 1;
       const channels = channelSources(aggregate);
-      if (channels.length && channels.length !== aggregate.sources.length || needed !== void 0 && (channels.length !== needed || channels.length !== aggregate.sources.length) || aggregate.energy_mode === "none" && aggregate.outputs.kwh || channels.some(
+      if (aggregate.energy_mode === "none" && aggregate.outputs.kwh || channels.some(
         (channel) => channel < 1 || channel > ctCount || !configuration.channels[channel - 1]?.enabled
       ))
         return false;
@@ -9882,7 +9894,7 @@ class CircuitSetupPanel extends i$2 {
       drafts: this.visibleDrafts(),
       actionLabel: this.labelOnly && this.labelEdits.size ? this.meterConfiguration ? "Review Home Assistant names" : "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
       busyLabel: this.labelOnly ? "Checking Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
-      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
+      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles on Circuits & CTs." : "",
       labelOnly: this.labelOnly,
       busy: this.pendingAction === "session",
       configuration: this.labelOnly ? null : this.meterConfiguration?.configuration ?? null,

@@ -3380,7 +3380,7 @@ export class CircuitSetupPanel extends LitElement {
       drafts: this.visibleDrafts(),
       actionLabel: this.labelOnly && this.labelEdits.size ? this.meterConfiguration ? "Review Home Assistant names" : "Save Home Assistant names" : !this.labelOnly && this.hasCanonicalChanges() ? "Review configuration changes" : "Continue to calibration",
       busyLabel: this.labelOnly ? "Checking Home Assistant names…" : this.hasCanonicalChanges() ? "Preparing configuration review…" : "Continuing to calibration…",
-      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles above." : "",
+      blockedReason: !this.labelOnly && !this.legacyCircuitSemanticsConfirmed && this.configurationMode === "legacy_editable" ? "Confirm used/unused channels and circuit roles on Circuits & CTs." : "",
       labelOnly: this.labelOnly,
       busy: this.pendingAction === "session",
       configuration: this.labelOnly ? null : this.meterConfiguration?.configuration ?? null,

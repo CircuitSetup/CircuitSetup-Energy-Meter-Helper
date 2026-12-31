@@ -678,6 +678,39 @@ for (const name of ["main-only", "one-addon"] as const) test(`totals defaults an
   expect((await fixture.state()).proposed_content).toContain("internal: true");
 });
 
+test("reviews a two-pole edit after fixing an unfinished total and confirming legacy roles", async ({ page }) => {
+  const fixture = await totalsFixture(page, "source-only");
+  await openEntry(page, fixture.url);
+  await page.getByRole("button", { name: "Review and manage with helper" }).click();
+  await page.getByLabel("Confirm electrical profile").check();
+  await page.locator('[data-action="continue-meter-settings"]').click();
+  await editCircuit(page, 3);
+  const role = page.getByLabel("CT3 role", { exact: true });
+  await role.selectOption("two_pole");
+  await showTotals(page);
+  await page.getByRole("button", { name: "Adopt managed totals" }).click();
+  await page.getByRole("button", { name: "Add whole home total" }).click();
+  await showCircuitEditor(page);
+  const review = page.getByRole("button", { name: "Review configuration changes" });
+  const status = page.locator(".editor-validation");
+  await expect(review).toBeDisabled();
+  await expect(status).toContainText(/Whole home total 1.*source/i);
+  await page.getByRole("button", { name: "Fix total" }).click();
+  await expect(page.getByLabel("aggregate-1 aggregate name")).toBeFocused();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("group", { name: "Whole home total 1 aggregate" }).getByRole("button", { name: "Delete total" }).click();
+  await showCircuitEditor(page);
+  await expect(status).toContainText("Confirm used/unused channels and circuit roles");
+  await expect(review).toBeDisabled();
+  await page.getByLabel("I reviewed used/unused channels and circuit roles").check();
+  await showTotals(page);
+  await showCircuitEditor(page);
+  await expect(role).toHaveValue("two_pole");
+  await expect(review).toBeEnabled();
+  await review.click();
+  await expect(page.locator(".review-changes")).toContainText(/CT3 role.*two pole/i);
+});
+
 test("CT names suggest a two-pole total only after both legs are identified", async ({ page }) => {
   const fixture = await totalsFixture(page, "main-only");
   await openInventory(page, fixture.url);
