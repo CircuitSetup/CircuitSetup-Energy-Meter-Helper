@@ -220,7 +220,10 @@ export function ctInventoryStep(
     }
     if (data.editor?.validationState === "pending" || (!labelOnly && nativeGraphState === "pending"))
       return data.totalsOnly ? "Checking total formulas…" : "Checking draft…";
-    if (!continueAllowed) return blockedReason || "Resolve the configuration requirements before continuing.";
+    if (!continueAllowed) {
+      if (blockedReason && !data.totalsOnly && reviewRequirements !== nothing) return nothing;
+      return blockedReason || "Resolve the configuration requirements before continuing.";
+    }
     return ready;
   };
   if (data.totalsOnly)
@@ -450,7 +453,7 @@ export function ctInventoryStep(
         >
           <div class="ct-header" role="row" aria-rowindex="1">
             <span role="columnheader">CT</span
-            >${labelOnly ? html`<span role="columnheader">Home Assistant name</span>` : html`<span role="columnheader">Used</span><span role="columnheader">Circuit name</span><span role="columnheader">Circuit type</span><span role="columnheader">CT model / rating</span><span role="columnheader">Range status</span>`}
+            >${labelOnly ? html`<span role="columnheader">Home Assistant name</span>` : html`<span role="columnheader">Active</span>${data.editor ? nothing : html`<span role="columnheader">Circuit name</span>`}<span role="columnheader">Circuit type</span><span role="columnheader">CT model / rating</span><span role="columnheader">Range status</span>`}
           </div>
           <div class="ct-window" aria-label="Current transformers">
             ${rows.map((channel) => {
@@ -554,7 +557,7 @@ export function ctInventoryStep(
                         class="circuit-summary"
                         data-channel=${channel.channel}
                       >
-                        <label class="ct-select"
+                        <label class="ct-select" title="Select for bulk editing"
                           ><input
                             type="checkbox"
                             aria-label=${`Select CT${channel.channel}`}
@@ -569,7 +572,7 @@ export function ctInventoryStep(
                             .value=${live(draft.name)}
                             @input=${(event: Event) => update(channel.channel, { name: (event.target as HTMLInputElement).value })}
                           /><small
-                            >${circuit?.enabled === false ? "Unused" : "Used"} ·
+                            >${circuit?.enabled === false ? "Inactive" : "Active"} ·
                             ${preset ? `${preset.rated_current_a} A` : draft.modelId || "Choose model"}
                             ·
                             ${circuit ? roleLabel(circuit.role) : "Circuit"}</small
@@ -590,7 +593,7 @@ export function ctInventoryStep(
                           aria-expanded=${draft.expanded}
                           @click=${() => update(channel.channel, { expanded: !draft.expanded })}
                         >
-                          ${draft.expanded ? "Close" : "Edit"}
+                          Edit
                         </button>
                       </div>`
                     : nothing
@@ -612,12 +615,11 @@ export function ctInventoryStep(
                     >
                     ${
                       circuit
-                        ? html`<label role="cell" class="check-row"
-                            ><span class="mobile-label">Used</span
+                        ? html`<label role="cell" class="check-row" title="Uncheck to mark this CT inactive"
                             ><input
                               type="checkbox"
-                              aria-label=${`CT${channel.channel} used`}
-                              .checked=${circuit.enabled}
+                              aria-label=${`CT${channel.channel} active`}
+                              .checked=${live(circuit.enabled)}
                               @change=${(event: Event) =>
                                 (event.target as HTMLInputElement).checked
                                   ? patchChannel(channel.channel, {
@@ -628,18 +630,18 @@ export function ctInventoryStep(
                                           : circuit.role,
                                     })
                                   : disableChannel(channel.channel)}
-                          /></label>`
+                          />Active</label>`
                         : html`<span role="cell"
-                            ><span class="mobile-label">Used</span>—</span
+                            ><span class="mobile-label">Active</span>—</span
                           >`
                     }
-                    <label role="cell"
+                    ${data.editor ? nothing : html`<label role="cell"
                       ><span class="mobile-label">Circuit name</span
                       ><input
-                        aria-label=${`CT${channel.channel}${data.editor ? " detail" : ""} name`}
+                        aria-label=${`CT${channel.channel} name`}
                         .value=${live(draft.name)}
                         @input=${(event: Event) => update(channel.channel, { name: (event.target as HTMLInputElement).value })}
-                    /></label>
+                    /></label>`}
                     ${
                       circuit
                         ? html`<label role="cell"
@@ -773,7 +775,9 @@ export function ctInventoryStep(
                             ?disabled=${labelOnly}
                             .checked=${draft.preserveExistingGain === true}
                             @change=${(event: Event) => update(channel.channel, { preserveExistingGain: (event.target as HTMLInputElement).checked, expanded: true })}
-                          />Keep existing gain; CT model not recorded.</label
+                          /><span>Keep existing gain (${channel.raw_gain_ct})
+                          ${draft.preserveExistingGain && preset && preset.model_id === channel.selected_model_id
+                            ? html`<small>Gain matches ${preset.label}</small>` : nothing}</span></label
                         >`
                       : nothing
                   }
@@ -868,7 +872,7 @@ export function ctInventoryStep(
         Showing ${rows[0]?.channel ?? 0}–${rows.at(-1)?.channel ?? 0} of
         ${inventory.channels.length} CTs
       </p>
-      ${data.editor && !data.totalsOnly && !labelOnly ? html`<div class="editor-totals-summary"><strong>Optional totals</strong><span>${configuration?.aggregates.length ?? 0} custom totals. Review formulas and overlapping sources before applying.</span><button class="secondary" @click=${actions.openTotals}>Configure totals</button></div>` : nothing}
+      ${data.editor && !data.totalsOnly && !labelOnly ? html`<div class="editor-totals-summary"><button class="secondary" @click=${actions.openTotals}>Configure totals</button><span>${configuration?.aggregates.length ?? 0} custom totals. Review formulas and overlapping sources before applying.</span></div>` : nothing}
       ${
         !data.editor || data.totalsOnly
           ? html`
@@ -879,14 +883,15 @@ export function ctInventoryStep(
             `
           : nothing
       }
-      ${reviewRequirements}
+      ${reviewRequirements !== nothing && meterInventory?.warnings.includes("legacy_generic_totals_unmanaged") ? html`<p class="warning-band" role="status">Existing generic totals are unmanaged and stay unchanged unless reviewed migration replaces them.</p>` : nothing}
       ${!continueAllowed || !validDrafts ? html`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctIssue || "Resolve the configuration requirements above before continuing."}</p>` : nothing}
       ${skip && existingConfiguration && !labelOnly ? html`<p>Continue with saved meter settings to leave draft configuration changes unapplied.</p>` : nothing}
       <footer class="action-footer offset-footer">
         ${
           data.editor
-            ? html`<div class="editor-validation" role="status">
-                  ${reviewStatus(`${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
+            ? html`<div class="editor-validation">
+                  <div role="status">${reviewStatus(reviewRequirements === nothing ? `${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes` : "")}</div>
+                  ${reviewRequirements}
                 </div>
                 ${
                   !validDrafts

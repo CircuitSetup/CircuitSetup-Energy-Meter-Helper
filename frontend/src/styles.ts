@@ -124,6 +124,7 @@ export const panelStyles = css`
   .ct-row input, .ct-row select { width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-small); }
   .ct-row input[type="checkbox"] { width: auto; }
   .preserve-gain { margin: 6px 10px; }
+  .preserve-gain small { display: block; color: var(--muted); }
   .technical-details { margin: 0; border: 0; border-radius: 0; }
   .mobile-label { display: none; }
   .ct-detail { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 32px; padding: 12px 20px; background: var(--surface-alt); border-top: 0; }
@@ -243,6 +244,20 @@ export const panelStyles = css`
   .job-progress progress { width: 100%; }
   details { margin-top: 18px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
   summary { display: flex; align-items: center; padding: 12px 16px; cursor: pointer; font-weight: var(--ha-font-weight-bold, 700); }
+  summary::-webkit-details-marker { display: none; }
+  summary::before, button[aria-expanded]::after {
+    content: "";
+    display: inline-block;
+    flex: none;
+    width: .5em;
+    height: .5em;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(-45deg);
+  }
+  summary::before { margin-right: 10px; }
+  button[aria-expanded]::after { margin-left: 4px; vertical-align: middle; }
+  details[open] > summary::before, button[aria-expanded="true"]::after { transform: rotate(45deg); }
   .technical-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 28px; padding: 0 16px 16px; }
   .action-footer { position: fixed; z-index: 2; right: 0; bottom: 0; left: 232px; display: flex; justify-content: space-between; padding: 14px 34px; background: var(--surface); border-top: 1px solid var(--border); box-shadow: 0 -2px 8px rgb(0 0 0 / 8%); }
   .action-footer.single { justify-content: flex-end; }

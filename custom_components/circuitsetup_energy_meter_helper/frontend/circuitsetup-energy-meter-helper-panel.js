@@ -3882,7 +3882,10 @@ function ctInventoryStep(data, actions) {
     }
     if (data.editor?.validationState === "pending" || !labelOnly && nativeGraphState === "pending")
       return data.totalsOnly ? "Checking total formulas…" : "Checking draft…";
-    if (!continueAllowed) return blockedReason || "Resolve the configuration requirements before continuing.";
+    if (!continueAllowed) {
+      if (blockedReason && !data.totalsOnly && reviewRequirements !== A) return A;
+      return blockedReason || "Resolve the configuration requirements before continuing.";
+    }
     return ready;
   };
   if (data.totalsOnly)
@@ -4073,7 +4076,7 @@ function ctInventoryStep(data, actions) {
         >
           <div class="ct-header" role="row" aria-rowindex="1">
             <span role="columnheader">CT</span
-            >${labelOnly ? b`<span role="columnheader">Home Assistant name</span>` : b`<span role="columnheader">Used</span><span role="columnheader">Circuit name</span><span role="columnheader">Circuit type</span><span role="columnheader">CT model / rating</span><span role="columnheader">Range status</span>`}
+            >${labelOnly ? b`<span role="columnheader">Home Assistant name</span>` : b`<span role="columnheader">Active</span>${data.editor ? A : b`<span role="columnheader">Circuit name</span>`}<span role="columnheader">Circuit type</span><span role="columnheader">CT model / rating</span><span role="columnheader">Range status</span>`}
           </div>
           <div class="ct-window" aria-label="Current transformers">
             ${rows.map((channel) => {
@@ -4173,7 +4176,7 @@ function ctInventoryStep(data, actions) {
                         class="circuit-summary"
                         data-channel=${channel.channel}
                       >
-                        <label class="ct-select"
+                        <label class="ct-select" title="Select for bulk editing"
                           ><input
                             type="checkbox"
                             aria-label=${`Select CT${channel.channel}`}
@@ -4188,7 +4191,7 @@ function ctInventoryStep(data, actions) {
                             .value=${l(draft.name)}
                             @input=${(event) => update(channel.channel, { name: event.target.value })}
                           /><small
-                            >${circuit?.enabled === false ? "Unused" : "Used"} ·
+                            >${circuit?.enabled === false ? "Inactive" : "Active"} ·
                             ${preset ? `${preset.rated_current_a} A` : draft.modelId || "Choose model"}
                             ·
                             ${circuit ? roleLabel(circuit.role) : "Circuit"}</small
@@ -4209,7 +4212,7 @@ function ctInventoryStep(data, actions) {
                           aria-expanded=${draft.expanded}
                           @click=${() => update(channel.channel, { expanded: !draft.expanded })}
                         >
-                          ${draft.expanded ? "Close" : "Edit"}
+                          Edit
                         </button>
                       </div>` : A}
                 <div
@@ -4227,26 +4230,25 @@ function ctInventoryStep(data, actions) {
                     <strong class="ct-index" role="cell"
                       >CT${channel.channel}</strong
                     >
-                    ${circuit ? b`<label role="cell" class="check-row"
-                            ><span class="mobile-label">Used</span
+                    ${circuit ? b`<label role="cell" class="check-row" title="Uncheck to mark this CT inactive"
                             ><input
                               type="checkbox"
-                              aria-label=${`CT${channel.channel} used`}
-                              .checked=${circuit.enabled}
+                              aria-label=${`CT${channel.channel} active`}
+                              .checked=${l(circuit.enabled)}
                               @change=${(event) => event.target.checked ? patchChannel(channel.channel, {
       enabled: true,
       role: circuit.role === "unused" ? "branch" : circuit.role
     }) : disableChannel(channel.channel)}
-                          /></label>` : b`<span role="cell"
-                            ><span class="mobile-label">Used</span>—</span
+                          />Active</label>` : b`<span role="cell"
+                            ><span class="mobile-label">Active</span>—</span
                           >`}
-                    <label role="cell"
+                    ${data.editor ? A : b`<label role="cell"
                       ><span class="mobile-label">Circuit name</span
                       ><input
-                        aria-label=${`CT${channel.channel}${data.editor ? " detail" : ""} name`}
+                        aria-label=${`CT${channel.channel} name`}
                         .value=${l(draft.name)}
                         @input=${(event) => update(channel.channel, { name: event.target.value })}
-                    /></label>
+                    /></label>`}
                     ${circuit ? b`<label role="cell"
                             ><span class="mobile-label">Circuit type</span
                             ><select
@@ -4345,7 +4347,8 @@ function ctInventoryStep(data, actions) {
                             ?disabled=${labelOnly}
                             .checked=${draft.preserveExistingGain === true}
                             @change=${(event) => update(channel.channel, { preserveExistingGain: event.target.checked, expanded: true })}
-                          />Keep existing gain; CT model not recorded.</label
+                          /><span>Keep existing gain (${channel.raw_gain_ct})
+                          ${draft.preserveExistingGain && preset && preset.model_id === channel.selected_model_id ? b`<small>Gain matches ${preset.label}</small>` : A}</span></label
                         >` : A}
                   ${!draft.preserveExistingGain && preset && (recommendation === null || effectiveRange < preset.rated_current_a) ? b`<div class="warning-band" role="status">CT${channel.channel}: this selection needs a range of at least ${preset.rated_current_a} A. Continue is blocked.${recommendation ? b`<button class="secondary" @click=${() => update(channel.channel, { multiplier: recommendation, multiplierMode: "automatic" })}>Use valid ×${recommendation} range</button>` : A}</div>` : A}
                   <details
@@ -4434,19 +4437,20 @@ function ctInventoryStep(data, actions) {
         Showing ${rows[0]?.channel ?? 0}–${rows.at(-1)?.channel ?? 0} of
         ${inventory.channels.length} CTs
       </p>
-      ${data.editor && !data.totalsOnly && !labelOnly ? b`<div class="editor-totals-summary"><strong>Optional totals</strong><span>${configuration?.aggregates.length ?? 0} custom totals. Review formulas and overlapping sources before applying.</span><button class="secondary" @click=${actions.openTotals}>Configure totals</button></div>` : A}
+      ${data.editor && !data.totalsOnly && !labelOnly ? b`<div class="editor-totals-summary"><button class="secondary" @click=${actions.openTotals}>Configure totals</button><span>${configuration?.aggregates.length ?? 0} custom totals. Review formulas and overlapping sources before applying.</span></div>` : A}
       ${!data.editor || data.totalsOnly ? b`
               ${!labelOnly && configuration && meterInventory ? totalsMigrationReview(meterInventory, updateConfiguration, nativePreview, freshTotals) : A}
               ${!labelOnly && configuration && totals ? defaultTotalsSection(configuration, totals, nativeTotalsReadable, nativeTotalsWritable, updateConfiguration, nativeGraphState, meterInventory?.capabilities.reason_codes, existingConfiguration) : A}
               ${!labelOnly && configuration && totals ? automaticTotalsSection(configuration, freshTotals || preserveNamedAutomaticDraft ? totals : null, automaticTotalsWritable, updateConfiguration, existingConfiguration) : A}
               ${!labelOnly && configuration ? advancedTotalsEditor(configuration, drafts, updateConfiguration, managedTotals, managedTotalsReason, totals, nativePreview, freshTotals, automaticSourcesFresh, existingConfiguration) : A}
             ` : A}
-      ${reviewRequirements}
+      ${reviewRequirements !== A && meterInventory?.warnings.includes("legacy_generic_totals_unmanaged") ? b`<p class="warning-band" role="status">Existing generic totals are unmanaged and stay unchanged unless reviewed migration replaces them.</p>` : A}
       ${!continueAllowed || !validDrafts ? b`<p class="warning-band" role="status" data-ct-blocked-reason>${blockedReason || ctIssue || "Resolve the configuration requirements above before continuing."}</p>` : A}
       ${skip && existingConfiguration && !labelOnly ? b`<p>Continue with saved meter settings to leave draft configuration changes unapplied.</p>` : A}
       <footer class="action-footer offset-footer">
-        ${data.editor ? b`<div class="editor-validation" role="status">
-                  ${reviewStatus(`${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes`)}
+        ${data.editor ? b`<div class="editor-validation">
+                  <div role="status">${reviewStatus(reviewRequirements === A ? `${data.editor.meterCount} meter changes · ${data.editor.labelCount} Home Assistant name changes` : "")}</div>
+                  ${reviewRequirements}
                 </div>
                 ${!validDrafts ? b`<button
                         class="secondary"
@@ -4788,8 +4792,6 @@ const editorStyles = i$5`
   .editor-guides details { margin: 0; flex: 1; min-width: 120px; }
   .editor-guides details[open] { flex: 1 0 100%; }
   .editor-guides summary { padding: 4px 10px; font-size: 13px; }
-  .editor-guides summary::after { margin-left: auto; content: "+"; }
-  .editor-guides details[open] summary::after { content: "−"; }
   .compact-editor .graph-status { min-height: 0; }
   .compact-editor .circuit-summary input:not([type=checkbox]), .editor-toolbar input { padding: 6px 9px; border: 1px solid var(--border); }
   .compact-editor .circuit-summary { padding: 5px 8px; }
@@ -4810,7 +4812,7 @@ const editorStyles = i$5`
     .compact-editor .editor-counts { display: none; }
     .compact-editor .editor-toolbar label { min-width: 120px; }
     .compact-editor .editor-toolbar button { font-size: 13px; padding: 6px 8px; }
-    .compact-editor .circuit-summary { padding: 4px; column-gap: 4px; grid-template-columns: 52px minmax(0, 1fr) 44px 44px; }
+    .compact-editor .circuit-summary { padding: 4px; column-gap: 4px; grid-template-columns: 52px minmax(0, 1fr) 44px 52px; }
     .compact-editor .circuit-summary small { font-size: 11px; line-height: 1.35; }
     .compact-editor .action-footer.offset-footer { position: fixed; inset: auto 0 0; width: auto; padding: 8px 10px; gap: 6px; display: flex; flex-wrap: wrap; align-items: center; }
     .compact-editor .action-footer.offset-footer button { font-size: 13px; padding: 6px; }
@@ -4887,13 +4889,22 @@ const editorStyles = i$5`
   .compact-editor .ct-header {
     display: none;
   }
+  .compact-editor .ct-row {
+    grid-template-columns: max-content max-content minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr);
+  }
+  .compact-editor .ct-row .mobile-label { display: block; color: var(--muted); font-size: 12px; font-weight: 700; }
+  .compact-editor .ct-index, .compact-editor .ct-row > .check-row { align-self: center; }
+  @media (max-width: 720px) {
+    .compact-editor .ct-row { grid-template-columns: max-content minmax(0, 1fr); }
+    .compact-editor .ct-row > :nth-child(n+3) { grid-column: 1 / -1; }
+  }
   .compact-editor .ct-window {
     max-height: none;
     overflow: visible;
   }
   .circuit-summary {
     display: grid;
-    grid-template-columns: 62px minmax(0, 1fr) 44px 44px;
+    grid-template-columns: 62px minmax(0, 1fr) 44px 52px;
     align-items: center;
     gap: 6px;
     padding: 7px 0;
@@ -4927,12 +4938,13 @@ const editorStyles = i$5`
   }
   .editor-totals-summary {
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
     gap: 8px;
     padding: 10px 0;
   }
   .editor-totals-summary span {
-    flex: 1;
+    flex: 1 1 180px;
     font-size: 13px;
   }
   .editor-validation {
@@ -6245,6 +6257,7 @@ const panelStyles = i$5`
   .ct-row input, .ct-row select { width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-small); }
   .ct-row input[type="checkbox"] { width: auto; }
   .preserve-gain { margin: 6px 10px; }
+  .preserve-gain small { display: block; color: var(--muted); }
   .technical-details { margin: 0; border: 0; border-radius: 0; }
   .mobile-label { display: none; }
   .ct-detail { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 32px; padding: 12px 20px; background: var(--surface-alt); border-top: 0; }
@@ -6364,6 +6377,20 @@ const panelStyles = i$5`
   .job-progress progress { width: 100%; }
   details { margin-top: 18px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
   summary { display: flex; align-items: center; padding: 12px 16px; cursor: pointer; font-weight: var(--ha-font-weight-bold, 700); }
+  summary::-webkit-details-marker { display: none; }
+  summary::before, button[aria-expanded]::after {
+    content: "";
+    display: inline-block;
+    flex: none;
+    width: .5em;
+    height: .5em;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(-45deg);
+  }
+  summary::before { margin-right: 10px; }
+  button[aria-expanded]::after { margin-left: 4px; vertical-align: middle; }
+  details[open] > summary::before, button[aria-expanded="true"]::after { transform: rotate(45deg); }
   .technical-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 28px; padding: 0 16px 16px; }
   .action-footer { position: fixed; z-index: 2; right: 0; bottom: 0; left: 232px; display: flex; justify-content: space-between; padding: 14px 34px; background: var(--surface); border-top: 1px solid var(--border); box-shadow: 0 -2px 8px rgb(0 0 0 / 8%); }
   .action-footer.single { justify-content: flex-end; }
@@ -9913,13 +9940,11 @@ class CircuitSetupPanel extends i$2 {
       automaticSourcesFresh: this.automaticSourcesFresh(),
       existingConfiguration: this.journeyOrigin === "existing_meter" && this.sourceMeterConfiguration?.deviceId === this.selectedDeviceId && this.sourceMeterConfiguration?.meter.source_sha256 === this.meterConfiguration?.source_sha256 ? this.sourceMeterConfiguration?.meter.configuration ?? null : null,
       reviewRequirements: this.configurationMode === "legacy_editable" && this.existingConfigurationChoice === "manage_with_helper" && !this.labelOnly ? b`
-        ${!this.legacyCircuitSemanticsConfirmed ? b`<p class="info-band" role="status">Review and confirm used/unused channels and circuit roles to enable Continue.</p>` : A}
         <label class="check-row legacy-semantics"><input type="checkbox" aria-label="I reviewed used/unused channels and circuit roles" .checked=${this.legacyCircuitSemanticsConfirmed} @change=${(event) => {
         this.legacyCircuitSemanticsConfirmed = event.target.checked;
         if (this.legacyCircuitSemanticsConfirmed && this.meterConfiguration) this.updateCircuitConfiguration(this.meterConfiguration.configuration);
         else this.requestUpdate();
-      }} />I reviewed used/unused channels and circuit roles.</label>
-        ${this.meterConfiguration?.warnings.includes("legacy_generic_totals_unmanaged") ? b`<p class="warning-band" role="status">Existing generic totals are unmanaged and stay unchanged unless reviewed migration replaces them.</p>` : A}` : A
+      }} />I reviewed used/unused channels and circuit roles</label>` : A
     }, {
       setBoard: (board) => {
         this.board = board;
